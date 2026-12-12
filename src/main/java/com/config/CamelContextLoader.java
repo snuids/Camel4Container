@@ -17,6 +17,7 @@ import java.util.Set;
 import java.util.concurrent.TimeUnit;
 
 import javax.management.MBeanAttributeInfo;
+import javax.xml.parsers.DocumentBuilderFactory;
 import javax.management.MBeanInfo;
 import javax.management.MBeanServer;
 import javax.management.ObjectName;
@@ -32,6 +33,9 @@ import org.apache.camel.spi.Resource;
 import org.apache.camel.spi.RouteController;
 import org.apache.camel.support.ResourceHelper;
 import org.springframework.context.support.ClassPathXmlApplicationContext;
+import org.w3c.dom.Document;
+import org.w3c.dom.Element;
+import org.w3c.dom.NodeList;
 
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -54,6 +58,9 @@ public class CamelContextLoader {
     // Renseigne par stop()/reload() : le shutdown hook s'en sert pour ne pas annoncer un arret
     // systeme quand la sortie vient de nous.
     private static volatile String stopReason = null;
+
+    // Repertoire de routes force en ligne de commande (2e argument de --check).
+    private static Path routesDirOverride = null;
 
     private static String env(String name) {
         String value = System.getenv(name);
@@ -87,9 +94,19 @@ public class CamelContextLoader {
         System.exit(1);
     }
 
-    public static void main(String[] args) {
+    public static void main(String[] args) throws Exception {
+        // `--check` : dire si un fichier de routes demarrerait, sans demarrer le worker. Aucun
+        // consommateur n'est cree, le broker n'est pas contacte : c'est la verification a passer
+        // avant de poser un fichier en production, celle qui evite la boucle de redemarrages.
+        if (args.length > 0 && "--check".equals(args[0])) {
+            if (args.length > 2) {
+                routesDirOverride = Paths.get(args[2]);
+            }
+            checkRouteFiles(args.length > 1 ? args[1] : null);
+            return;
+        }
         if (args.length < 1) {
-            stop("argument manquant : chemin du camel-context.xml attendu", null);
+            stop("argument manquant : chemin du camel-context.xml attendu (ou --check <chemin>)", null);
         }
 
 
@@ -429,6 +446,161 @@ public class CamelContextLoader {
         }
         System.out.println(resources.size() + " fichier(s) YAML charge(s) depuis " + routesDir);
         return resources.size();
+    }
+
+    // ---------------------------------------------------------------------
+    // --check : valider des fichiers de routes sans demarrer le worker
+    // ---------------------------------------------------------------------
+
+    /**
+     * Charge le XML et les YAML dans un contexte jetable, sans demarrer aucune route : la creation
+     * d'une route resout ses endpoints, ce qui attrape exactement ce que Kaoto produit de fautif
+     * (quartz sans groupe/trigger, cron invalide, expression Simple illisible) sans creer un seul
+     * consommateur. Sortie 0 si tout est acceptable, 1 sinon.
+     */
+    private static void checkRouteFiles(String xmlArg) throws Exception {
+        if (xmlArg == null) {
+            System.out.println("Usage: java -jar app.jar --check <camel-context.xml> [repertoire de routes]");
+            System.exit(1);
+        }
+        Path xmlPath = Paths.get(xmlArg);
+        Path routesDir = routesDirOverride != null ? routesDirOverride : routesDirectory(xmlPath);
+
+        int refused = 0;
+        CamelContext probe;
+        ClassPathXmlApplicationContext holder = null;
+        try {
+            // Le contexte doit porter les <bean> du XML (le composant jms, en particulier) mais
+            // ne doit PAS demarrer : sans cela les consommateurs se connecteraient au broker et
+            // voleraient des messages au worker en production.
+            holder = springContextForCheck(xmlPath);
+            probe = holder.getBean(CamelContext.class);
+        } catch (Exception e) {
+            System.out.println("CHECK KO   " + xmlPath + " : XML refuse par Spring — " + oneLine(e));
+            System.exit(1);
+            return;
+        }
+        try {
+            refused += checkXml(probe, xmlPath);
+            refused += checkYaml(probe, routesDir);
+        } finally {
+            holder.close();
+        }
+
+        if (refused == 0) {
+            System.out.println("CHECK OK : rien de refuse, ce worker demarrerait.");
+            System.exit(0);
+        }
+        System.out.println("CHECK KO : " + refused + " refus — ce worker ne demarrerait pas.");
+        System.exit(1);
+    }
+
+    /**
+     * Contexte Spring charge depuis une copie du XML ou `autoStartup="false"` a ete ajoute : les
+     * beans existent (donc les composants Camel du XML), mais aucune route n'est demarree et aucune
+     * connexion n'est ouverte. Verifier ne doit pas voler de messages au worker en production.
+     *
+     * Limite assumee : sans demarrage, les routes declarees en XML ne sont pas creees, donc une
+     * expression fautive dans une route XML ne sera vue qu'au demarrage. Les URI, elles, sont
+     * resolues ici.
+     */
+    private static ClassPathXmlApplicationContext springContextForCheck(Path xmlPath) throws Exception {
+        String xml = new String(Files.readAllBytes(xmlPath), java.nio.charset.StandardCharsets.UTF_8);
+        String patched = xml.replaceFirst("<camelContext([^>]*)>", "<camelContext$1 autoStartup=\"false\">");
+        if (patched.equals(xml)) {
+            throw new IllegalStateException("pas d'element <camelContext> dans " + xmlPath);
+        }
+        Path copy = Files.createTempFile("camel-check-", ".xml");
+        copy.toFile().deleteOnExit();
+        Files.write(copy, patched.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        return new ClassPathXmlApplicationContext("file:" + copy.toAbsolutePath());
+    }
+
+    /** Les URI du XML Spring : chaque endpoint est resolu, donc chaque parametre est valide. */
+    private static int checkXml(CamelContext probe, Path xmlPath) {
+        int uris = 0;
+        int refused = 0;
+        try {
+            Document document = DocumentBuilderFactory.newInstance().newDocumentBuilder()
+                    .parse(xmlPath.toFile());
+            NodeList elements = document.getElementsByTagName("*");
+            for (int i = 0; i < elements.getLength(); i++) {
+                Element element = (Element) elements.item(i);
+                if (!element.hasAttribute("uri")) {
+                    continue;
+                }
+                String uri = element.getAttribute("uri").trim();
+                if (uri.isEmpty() || uri.contains("${")) {
+                    continue;   // parametre a l'execution : non verifiable ici
+                }
+                uris++;
+                try {
+                    probe.getEndpoint(uri);
+                } catch (Exception e) {
+                    refused++;
+                    System.out.println("CHECK KO   " + uri + " : " + oneLine(e));
+                }
+            }
+            System.out.println("CHECK " + (refused == 0 ? "OK " : "KO ") + xmlPath + " : "
+                    + uris + " URI resolues, " + refused + " refusee(s)");
+            return refused;
+        } catch (Exception e) {
+            System.out.println("CHECK KO   " + xmlPath + " : XML illisible — " + oneLine(e));
+            return 1;
+        }
+    }
+
+    /** Les fichiers YAML : deserialisation + creation des routes (les endpoints y sont resolus). */
+    private static int checkYaml(CamelContext probe, Path routesDir) {
+        if (routesDir == null || !Files.isDirectory(routesDir)) {
+            System.out.println("CHECK OK   pas de repertoire de routes YAML (" + routesDir + ")");
+            return 0;
+        }
+        int accepted = 0;
+        int refused = 0;
+        YamlRoutesBuilderLoader loader = new YamlRoutesBuilderLoader();
+        loader.setCamelContext(probe);
+        try {
+            loader.start();
+            try (DirectoryStream<Path> stream = Files.newDirectoryStream(routesDir, "*.{yaml,yml}")) {
+                for (Path file : stream) {
+                    Resource resource = ResourceHelper.resolveResource(probe, file.toUri().toString());
+                    try {
+                        RoutesBuilder builder = loader.loadRoutesBuilder(resource);
+                        probe.addRoutes(builder);
+                        accepted++;
+                        System.out.println("CHECK OK   " + file.getFileName());
+                    } catch (Exception e) {
+                        refused++;
+                        System.out.println("CHECK KO   " + file.getFileName() + " : " + oneLine(e));
+                    }
+                }
+            }
+        } catch (Exception e) {
+            System.out.println("CHECK KO   " + routesDir + " : " + oneLine(e));
+            return refused + 1;
+        } finally {
+            try {
+                loader.stop();
+            } catch (Exception ignored) {
+                // rien a faire : le contexte jetable est jete juste apres
+            }
+        }
+        System.out.println("CHECK " + (refused == 0 ? "OK " : "KO ") + routesDir + " : "
+                + accepted + " fichier(s) accepte(s), " + refused + " refuse(s)");
+        return refused;
+    }
+
+    /** Une ligne lisible : le message le plus parlant de la chaine, sans les sauts de ligne. */
+    private static String oneLine(Throwable error) {
+        for (Throwable current = error; current != null; current = current.getCause()) {
+            String message = current.getMessage();
+            if (message != null && !message.trim().isEmpty()) {
+                String[] lines = message.split("\n");
+                return lines[0].trim();
+            }
+        }
+        return error.getClass().getName();
     }
 
     private static void stopProducerTemplate() {

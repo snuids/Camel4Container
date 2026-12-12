@@ -6,16 +6,16 @@ dans l'image : c'est le fichier monté qui décrit le travail du worker.
 
 ```sh
 docker run --rm -v /data/nyx/camels/camelworker1/camel-context.xml:/app/camel-context.xml \
-  snuids/camel4:v1.7
+  snuids/camel4:v1.8
 ```
 
 ## Version
 
-**Une seule version, partout : `v1.7`.**
+**Une seule version, partout : `v1.8`.**
 
 | où | comment |
 |---|---|
-| tag de l'image | `snuids/camel4:v1.7`, pris dans la **première ligne** du message de commit |
+| tag de l'image | `snuids/camel4:v1.8`, pris dans la **première ligne** du message de commit |
 | label OCI | `org.opencontainers.image.version`, posé à la construction |
 | variable d'environnement | `CAMEL_WORKER_VERSION`, même valeur, surchargeable par le compose |
 | lifesign | la route `ModuleInfo` publie `CAMEL_WORKER_VERSION` dans `NYX_MODULE_INFO` |
@@ -27,10 +27,10 @@ construction (le tag) et laisse le compose suivre :
 
 ```yaml
   camelworker1:
-    image: snuids/camel4:v1.7
+    image: snuids/camel4:v1.8
     environment:
       - workflow=CamelWorker1
-      - CAMEL_WORKER_VERSION=v1.7   # même valeur que le tag
+      - CAMEL_WORKER_VERSION=v1.8   # même valeur que le tag
 ```
 
 ## Dépendances
@@ -47,8 +47,8 @@ version que la LTS embarque.
 ## Construire
 
 ```sh
-docker build --build-arg VERSION=v1.7 --build-arg REVISION=$(git rev-parse --short HEAD) \
-  -t snuids/camel4:v1.7 .
+docker build --build-arg VERSION=v1.8 --build-arg REVISION=$(git rev-parse --short HEAD) \
+  -t snuids/camel4:v1.8 .
 ```
 
 La CI (`.github/workflows/build-container.yml`) fait exactement cela : elle prend le premier mot de
@@ -91,13 +91,42 @@ blanche.
 
 
 
+## Valider des routes avant de les poser (`--check`)
+
+```sh
+docker run --rm --entrypoint java -v /data/nyx/camels/camelworker2:/w:ro \
+  snuids/camel4:v1.8 -jar /app/app.jar --check /w/camel-context.xml /w/routes
+```
+
+Sortie **0** : le worker démarrerait. Sortie **1** : refusé, avec la raison sur une ligne. Rien ne
+démarre, aucun consommateur n'est créé — vérifier ne doit pas voler de messages au worker qui
+tourne. Le contexte est chargé depuis une **copie temporaire** du XML où `autoStartup="false"` a été
+ajouté : les `<bean>` existent (le composant `jms`, en particulier), mais aucune connexion au broker
+n'est ouverte.
+
+Vérifié : le XML s'ouvre et Spring l'accepte ; chaque `uri="..."` du XML est résolue (composant
+inconnu, paramètre invalide, cron illisible) ; chaque `*.camel.yaml` du répertoire est désérialisé
+**et ses routes créées**, ce qui résout tous ses endpoints.
+
+Non vérifié : les expressions internes à une route déclarée en XML (une route XML n'est créée qu'au
+démarrage). Côté YAML — le cas de Kaoto — tout ce qui casse au chargement est vu.
+
+Exemple de sortie, sur le fichier qui a mis `camelworker2` en boucle :
+
+```
+CHECK OK ./camel-context.xml : 0 URI resolues, 0 refusee(s)
+CHECK KO   camelworker2.camel.yaml : Failed to create route: Route Quartz at: >>> Choice[[When[simple{1==1
+CHECK KO ./routes : 0 fichier(s) accepte(s), 1 refuse(s)
+CHECK KO : 1 refus — ce worker ne demarrerait pas.
+```
+
 ## Pourquoi le conteneur s'est arrêté
 
 Chaque sortie laisse **une ligne** qui dit quoi, dans quelle phase, pour quel workflow et quelle
 version — sur la sortie standard **et** dans `logs/main.log`, puisque c'est là qu'on regarde :
 
 ```
-ERROR - ARRET (phase=chargement des routes YAML de /app/./routes, workflow=CamelWorker2, version=v1.7) :
+ERROR - ARRET (phase=chargement des routes YAML de /app/./routes, workflow=CamelWorker2, version=v1.8) :
         routes YAML refusees par Camel — fichier invalide dans /app/./routes
 ERROR -   cause : java.lang.IllegalStateException — fichier file:///app/routes/camelworker2.camel.yaml :
         Failed to create route: Route Quartz at: >>> Choice[[When[simple{1==1
