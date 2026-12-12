@@ -33,19 +33,63 @@ import org.apache.camel.spi.RouteController;
 import org.apache.camel.support.ResourceHelper;
 import org.springframework.context.support.ClassPathXmlApplicationContext;
 
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.Logger;
+
 import com.fasterxml.jackson.databind.ObjectMapper;
 
 
 public class CamelContextLoader {
 
+    private static final Logger LOG = LogManager.getLogger(CamelContextLoader.class);
+
     // Un seul ProducerTemplate pour toute la duree de vie du processus : en creer un a chaque tour
     // (toutes les 5 s) ouvrait un producer sur le broker sans jamais le liberer.
     private static volatile ProducerTemplate producerTemplate;
 
+    // Ce que le processus faisait au moment de mourir. C'est la question qu'on se pose en lisant
+    // `docker logs` apres coup, et rien ne la repondait : on ne voyait qu'une pile d'exception.
+    private static volatile String phase = "initialisation";
+
+    // Renseigne par stop()/reload() : le shutdown hook s'en sert pour ne pas annoncer un arret
+    // systeme quand la sortie vient de nous.
+    private static volatile String stopReason = null;
+
+    private static String env(String name) {
+        String value = System.getenv(name);
+        return (value == null || value.trim().isEmpty()) ? "?" : value.trim();
+    }
+
+    /**
+     * Sortie en erreur, en une ligne : quoi, dans quelle phase, pour quel workflow et quelle
+     * version. La pile complete n'est ecrite que si CAMEL_EXIT_STACK=1, sinon elle noie la ligne.
+     */
+    private static void stop(String why, Throwable cause) {
+        stopReason = "ARRET (phase=" + phase + ", workflow=" + env("workflow")
+                + ", version=" + env("CAMEL_WORKER_VERSION") + ") : " + why;
+        LOG.error(stopReason);
+        if (cause != null) {
+            LOG.error("  cause : " + cause.getClass().getName()
+                    + (cause.getMessage() == null ? "" : " — " + cause.getMessage()));
+            if ("1".equals(System.getenv("CAMEL_EXIT_STACK"))) {
+                LOG.error("  pile complete :", cause);
+            }
+        }
+        System.exit(1);
+    }
+
+    /** Sortie volontaire pour recharger les routes : ce n'est pas une panne, ca se lit comme tel. */
+    private static void reload(String why) {
+        stopReason = "RECHARGEMENT (phase=" + phase + ", workflow=" + env("workflow")
+                + ", version=" + env("CAMEL_WORKER_VERSION") + ") : " + why
+                + " — le conteneur redemarre et relit les routes.";
+        LOG.info(stopReason);
+        System.exit(1);
+    }
+
     public static void main(String[] args) {
         if (args.length < 1) {
-            System.out.println("Usage: java -jar <jarfile> path/to/camel-context.xml");
-            System.exit(1);
+            stop("argument manquant : chemin du camel-context.xml attendu", null);
         }
 
 
@@ -59,16 +103,32 @@ public class CamelContextLoader {
         }
         System.out.println("Implementation-Version: "
                 + CamelContextLoader.class.getPackage().getImplementationVersion());
+        LOG.info("DEMARRAGE (workflow={}, version={}, xml={}, implementation={})",
+                env("workflow"), env("CAMEL_WORKER_VERSION"), args[0],
+                CamelContextLoader.class.getPackage().getImplementationVersion());
 
         String path = "file:" + args[0];
         Path filePath = Paths.get(args[0]);
 
         // Load the Spring context from the external XML file
-        final ClassPathXmlApplicationContext applicationContext
-                = new ClassPathXmlApplicationContext(path);
+        phase = "chargement du XML Spring " + args[0];
+        final ClassPathXmlApplicationContext applicationContext;
+        try {
+            applicationContext = new ClassPathXmlApplicationContext(path);
+        } catch (Exception e) {
+            stop("XML Spring refuse par Spring (" + args[0] + ")", e);
+            return;
+        }
 
         // Get the Camel context from the Spring context
-        CamelContext camelContext = applicationContext.getBean(CamelContext.class);
+        phase = "lecture du bean CamelContext";
+        CamelContext camelContext;
+        try {
+            camelContext = applicationContext.getBean(CamelContext.class);
+        } catch (Exception e) {
+            stop("aucun CamelContext dans " + args[0], e);
+            return;
+        }
 
         // Le bean jms est optionnel : ce chargeur ne doit pas exiger ActiveMQ pour demarrer un
         // contexte qui ne parle qu'a des fichiers, un timer ou du FTP. L'ancien getBean(...) levait
@@ -93,12 +153,19 @@ public class CamelContextLoader {
         // liberer les consommateurs JMS. Le `close()` du finally ne s'executait jamais a cause de
         // la boucle infinie.
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+            if (stopReason == null) {
+                LOG.info("ARRET DEMANDE PAR LE SYSTEME (phase=" + phase + ", workflow="
+                        + env("workflow") + ", version=" + env("CAMEL_WORKER_VERSION")
+                        + ") : signal recu (docker stop, SIGTERM/SIGINT) — fermeture du contexte.");
+            } else {
+                LOG.info("fermeture du contexte apres : " + stopReason);
+            }
             System.out.println("Stopping Camel context...");
             stopProducerTemplate();
             try {
                 applicationContext.close();
             } catch (Exception e) {
-                e.printStackTrace();
+                LOG.error("fermeture du contexte en echec", e);
             }
             System.out.println("Camel context stopped.");
         }, "camel-shutdown"));
@@ -109,10 +176,18 @@ public class CamelContextLoader {
         // XML, sinon /app/routes. Absent, on ne charge que le XML (comportement d'avant).
         Path routesDir = routesDirectory(filePath);
 
+        phase = "chargement des routes YAML de " + routesDir;
         try {
             loadYamlRoutes(camelContext, routesDir);
+        } catch (Exception e) {
+            stop("routes YAML refusees par Camel — fichier invalide dans " + routesDir
+                    + " (voir la cause : elle nomme la route et l'element)", e);
+            return;
+        }
 
+        try {
             // Start the Camel context
+            phase = "demarrage du contexte Camel";
             camelContext.start();
             if (amq != null) {
                 producerTemplate = camelContext.createProducerTemplate();
@@ -141,6 +216,12 @@ public class CamelContextLoader {
                 System.out.println("Watching YAML routes in " + routesDir);
             }
 
+            phase = "veille";
+            LOG.info("DEMARRAGE OK (workflow={}, version={}, routes={}, routes YAML={}, statut={})",
+                    env("workflow"), env("CAMEL_WORKER_VERSION"),
+                    camelContext.getRoutes().size(),
+                    Files.isDirectory(routesDir) ? routesDir.toString() : "aucun",
+                    producerTemplate == null ? "non publie" : "publie sur ROUTE_STATUS");
             System.out.println("Camel context started...");
             MBeanServer mBeanServer = camelContext.getManagementStrategy().getManagementAgent().getMBeanServer();
             String fileName = filePath.getFileName().toString();
@@ -161,13 +242,13 @@ public class CamelContextLoader {
                                 && routesDir != null
                                 && ((Path) key.watchable()).equals(routesDir.toAbsolutePath());
                         if (changed.equals(fileName) || isYaml) {
-                            System.out.println("File " + filePath + " changed (" + event.kind()
-                                    + "), stopping to reload the routes.");
                             // Ferme le contexte avant de sortir pour que Camel arrete ses routes
                             // proprement ; le conteneur redemarre ensuite avec le nouveau fichier.
+                            phase = "veille";
                             stopProducerTemplate();
                             applicationContext.close();
-                            System.exit(1);
+                            reload("fichier de routes modifie : " + changed + " (" + event.kind() + ")");
+                            return;
                         }
                     }
                     key.reset();
@@ -176,10 +257,9 @@ public class CamelContextLoader {
                 System.out.println("Sleeping...");
             }
         } catch (Exception e) {
-            e.printStackTrace();
             // Sortie en erreur : sans code de retour non nul, un `restart: on-failure` ne relance
             // pas le conteneur et un demarrage rate passerait pour un arret normal.
-            System.exit(1);
+            stop("echec inattendu pendant « " + phase + " »", e);
         }
     }
 
@@ -333,9 +413,16 @@ public class CamelContextLoader {
         loader.start();
         try {
             for (Resource resource : resources) {
-                RoutesBuilder builder = loader.loadRoutesBuilder(resource);
-                camelContext.addRoutes(builder);
-                System.out.println("YAML route chargee : " + resource.getLocation());
+                try {
+                    RoutesBuilder builder = loader.loadRoutesBuilder(resource);
+                    camelContext.addRoutes(builder);
+                    System.out.println("YAML route chargee : " + resource.getLocation());
+                } catch (Exception e) {
+                    // Le message de Camel nomme la route et l'element fautif, pas le fichier :
+                    // avec plusieurs fichiers dans routes/, c'est celui-la qu'on cherche.
+                    throw new IllegalStateException("fichier " + resource.getLocation() + " : "
+                            + e.getMessage(), e);
+                }
             }
         } finally {
             loader.stop();

@@ -6,16 +6,16 @@ dans l'image : c'est le fichier monté qui décrit le travail du worker.
 
 ```sh
 docker run --rm -v /data/nyx/camels/camelworker1/camel-context.xml:/app/camel-context.xml \
-  snuids/camel4:v1.6
+  snuids/camel4:v1.7
 ```
 
 ## Version
 
-**Une seule version, partout : `v1.6`.**
+**Une seule version, partout : `v1.7`.**
 
 | où | comment |
 |---|---|
-| tag de l'image | `snuids/camel4:v1.6`, pris dans la **première ligne** du message de commit |
+| tag de l'image | `snuids/camel4:v1.7`, pris dans la **première ligne** du message de commit |
 | label OCI | `org.opencontainers.image.version`, posé à la construction |
 | variable d'environnement | `CAMEL_WORKER_VERSION`, même valeur, surchargeable par le compose |
 | lifesign | la route `ModuleInfo` publie `CAMEL_WORKER_VERSION` dans `NYX_MODULE_INFO` |
@@ -27,10 +27,10 @@ construction (le tag) et laisse le compose suivre :
 
 ```yaml
   camelworker1:
-    image: snuids/camel4:v1.6
+    image: snuids/camel4:v1.7
     environment:
       - workflow=CamelWorker1
-      - CAMEL_WORKER_VERSION=v1.6   # même valeur que le tag
+      - CAMEL_WORKER_VERSION=v1.7   # même valeur que le tag
 ```
 
 ## Dépendances
@@ -47,8 +47,8 @@ version que la LTS embarque.
 ## Construire
 
 ```sh
-docker build --build-arg VERSION=v1.6 --build-arg REVISION=$(git rev-parse --short HEAD) \
-  -t snuids/camel4:v1.6 .
+docker build --build-arg VERSION=v1.7 --build-arg REVISION=$(git rev-parse --short HEAD) \
+  -t snuids/camel4:v1.7 .
 ```
 
 La CI (`.github/workflows/build-container.yml`) fait exactement cela : elle prend le premier mot de
@@ -90,6 +90,30 @@ cette destination qu'aux comptes **administrateurs**, comme toute destination ho
 blanche.
 
 
+
+## Pourquoi le conteneur s'est arrêté
+
+Chaque sortie laisse **une ligne** qui dit quoi, dans quelle phase, pour quel workflow et quelle
+version — sur la sortie standard **et** dans `logs/main.log`, puisque c'est là qu'on regarde :
+
+```
+ERROR - ARRET (phase=chargement des routes YAML de /app/./routes, workflow=CamelWorker2, version=v1.7) :
+        routes YAML refusees par Camel — fichier invalide dans /app/./routes
+ERROR -   cause : java.lang.IllegalStateException — fichier file:///app/routes/camelworker2.camel.yaml :
+        Failed to create route: Route Quartz at: >>> Choice[[When[simple{1==1
+```
+
+Trois formes, selon ce qui s'est passé :
+
+| ligne | quand |
+|---|---|
+| `ARRET (phase=…, workflow=…, version=…)` | démarrage raté : XML refusé par Spring, routes YAML refusées, contexte qui ne démarre pas |
+| `RECHARGEMENT (phase=veille, …) : fichier de routes modifie : <fichier> (ENTRY_MODIFY)` | un fichier de routes a changé : sortie volontaire, le conteneur redémarre et relit |
+| `ARRET DEMANDE PAR LE SYSTEME (phase=…, …) : signal recu (docker stop, SIGTERM/SIGINT)` | `docker stop`, redémarrage de l'hôte : ce n'est pas une panne |
+
+La cause est sur la ligne suivante (`cause : <classe> — <message>`), et elle nomme le fichier, la
+route et l'élément fautif. La pile complète n'est écrite que si la variable `CAMEL_EXIT_STACK=1`
+est posée — ailleurs elle noierait la ligne utile.
 
 ## Routes YAML (`*.camel.yaml`, Kaoto)
 
