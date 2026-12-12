@@ -6,16 +6,16 @@ dans l'image : c'est le fichier monté qui décrit le travail du worker.
 
 ```sh
 docker run --rm -v /data/nyx/camels/camelworker1/camel-context.xml:/app/camel-context.xml \
-  snuids/camel4:v1.8
+  snuids/camel4:v1.9
 ```
 
 ## Version
 
-**Une seule version, partout : `v1.8`.**
+**Une seule version, partout : `v1.9`.**
 
 | où | comment |
 |---|---|
-| tag de l'image | `snuids/camel4:v1.8`, pris dans la **première ligne** du message de commit |
+| tag de l'image | `snuids/camel4:v1.9`, pris dans la **première ligne** du message de commit |
 | label OCI | `org.opencontainers.image.version`, posé à la construction |
 | variable d'environnement | `CAMEL_WORKER_VERSION`, même valeur, surchargeable par le compose |
 | lifesign | la route `ModuleInfo` publie `CAMEL_WORKER_VERSION` dans `NYX_MODULE_INFO` |
@@ -27,10 +27,10 @@ construction (le tag) et laisse le compose suivre :
 
 ```yaml
   camelworker1:
-    image: snuids/camel4:v1.8
+    image: snuids/camel4:v1.9
     environment:
       - workflow=CamelWorker1
-      - CAMEL_WORKER_VERSION=v1.8   # même valeur que le tag
+      - CAMEL_WORKER_VERSION=v1.9   # même valeur que le tag
 ```
 
 ## Dépendances
@@ -47,8 +47,8 @@ version que la LTS embarque.
 ## Construire
 
 ```sh
-docker build --build-arg VERSION=v1.8 --build-arg REVISION=$(git rev-parse --short HEAD) \
-  -t snuids/camel4:v1.8 .
+docker build --build-arg VERSION=v1.9 --build-arg REVISION=$(git rev-parse --short HEAD) \
+  -t snuids/camel4:v1.9 .
 ```
 
 La CI (`.github/workflows/build-container.yml`) fait exactement cela : elle prend le premier mot de
@@ -95,7 +95,7 @@ blanche.
 
 ```sh
 docker run --rm --entrypoint java -v /data/nyx/camels/camelworker2:/w:ro \
-  snuids/camel4:v1.8 -jar /app/app.jar --check /w/camel-context.xml /w/routes
+  snuids/camel4:v1.9 -jar /app/app.jar --check /w/camel-context.xml /w/routes
 ```
 
 Sortie **0** : le worker démarrerait. Sortie **1** : refusé, avec la raison sur une ligne. Rien ne
@@ -126,7 +126,7 @@ Chaque sortie laisse **une ligne** qui dit quoi, dans quelle phase, pour quel wo
 version — sur la sortie standard **et** dans `logs/main.log`, puisque c'est là qu'on regarde :
 
 ```
-ERROR - ARRET (phase=chargement des routes YAML de /app/./routes, workflow=CamelWorker2, version=v1.8) :
+ERROR - ARRET (phase=chargement des routes YAML de /app/./routes, workflow=CamelWorker2, version=v1.9) :
         routes YAML refusees par Camel — fichier invalide dans /app/./routes
 ERROR -   cause : java.lang.IllegalStateException — fichier file:///app/routes/camelworker2.camel.yaml :
         Failed to create route: Route Quartz at: >>> Choice[[When[simple{1==1
@@ -143,6 +143,19 @@ Trois formes, selon ce qui s'est passé :
 La cause est sur la ligne suivante (`cause : <classe> — <message>`), et elle nomme le fichier, la
 route et l'élément fautif. La pile complète n'est écrite que si la variable `CAMEL_EXIT_STACK=1`
 est posée — ailleurs elle noierait la ligne utile.
+
+**La raison est aussi la dernière ligne du log.** Camel écrit son propre arrêt (quartz, routes,
+« Camel context stopped. ») après le début du shutdown : sans ça, `docker logs --tail 3` montrait la
+fermeture et pas la cause. La toute dernière ligne est donc :
+
+```
+ERROR - DERNIER MOT : ARRET (phase=chargement des routes YAML de /app/./routes, workflow=CamelWorker2, version=v1.9) : routes YAML refusees par Camel — fichier invalide dans /app/./routes
+```
+
+Et la raison du dernier **échec** est écrite dans `logs/last-exit.log`, à côté de `main.log` : le
+volume `…/logs/camels/<worker>` la garde d'un redémarrage à l'autre, donc elle se lit depuis l'hôte
+sans `docker logs`. Un arrêt propre (`SIGTERM`) ne l'écrase pas — c'est la dernière panne qu'on
+cherche après une boucle.
 
 ## Routes YAML (`*.camel.yaml`, Kaoto)
 

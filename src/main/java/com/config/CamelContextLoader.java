@@ -59,6 +59,10 @@ public class CamelContextLoader {
     // systeme quand la sortie vient de nous.
     private static volatile String stopReason = null;
 
+    // Pose par le shutdown hook : la boucle s'arrete de parler, sinon ses « Sleeping... » passent
+    // apres la raison et redeviennent la derniere ligne du log.
+    private static volatile boolean shuttingDown = false;
+
     // Repertoire de routes force en ligne de commande (2e argument de --check).
     private static Path routesDirOverride = null;
 
@@ -82,6 +86,7 @@ public class CamelContextLoader {
                 LOG.error("  pile complete :", cause);
             }
         }
+        writeLastExit(stopReason, cause);
         System.exit(1);
     }
 
@@ -91,6 +96,7 @@ public class CamelContextLoader {
                 + ", version=" + env("CAMEL_WORKER_VERSION") + ") : " + why
                 + " — le conteneur redemarre et relit les routes.";
         LOG.info(stopReason);
+        writeLastExit(stopReason, null);
         System.exit(1);
     }
 
@@ -170,6 +176,7 @@ public class CamelContextLoader {
         // liberer les consommateurs JMS. Le `close()` du finally ne s'executait jamais a cause de
         // la boucle infinie.
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+            shuttingDown = true;
             if (stopReason == null) {
                 LOG.info("ARRET DEMANDE PAR LE SYSTEME (phase=" + phase + ", workflow="
                         + env("workflow") + ", version=" + env("CAMEL_WORKER_VERSION")
@@ -185,6 +192,11 @@ public class CamelContextLoader {
                 LOG.error("fermeture du contexte en echec", e);
             }
             System.out.println("Camel context stopped.");
+            // La derniere ligne d'un cycle rate doit etre la raison, pas « context stopped » :
+            // c'est ce que `docker logs --tail 3` montre, et Camel ecrit son propre arret
+            // (quartz, routes) entre la raison et la sortie.
+            LOG.error("DERNIER MOT : " + (stopReason != null ? stopReason
+                    : "ARRET DEMANDE PAR LE SYSTEME (signal) — pas une panne."));
         }, "camel-shutdown"));
 
         // Routes ecrites en YAML (`.camel.yaml`), celles que Kaoto sait editer, chargees dans le
@@ -242,7 +254,7 @@ public class CamelContextLoader {
             System.out.println("Camel context started...");
             MBeanServer mBeanServer = camelContext.getManagementStrategy().getManagementAgent().getMBeanServer();
             String fileName = filePath.getFileName().toString();
-            while (true) {
+            while (!shuttingDown) {
 
                 if ((mBeanServer != null) && (producerTemplate != null)) {
                     computeRouteStatus(mBeanServer);
@@ -271,7 +283,9 @@ public class CamelContextLoader {
                     key.reset();
                 }
 
-                System.out.println("Sleeping...");
+                if (!shuttingDown) {
+                    System.out.println("Sleeping...");
+                }
             }
         } catch (Exception e) {
             // Sortie en erreur : sans code de retour non nul, un `restart: on-failure` ne relance
@@ -493,6 +507,36 @@ public class CamelContextLoader {
         }
         System.out.println("CHECK KO : " + refused + " refus — ce worker ne demarrerait pas.");
         System.exit(1);
+    }
+
+    /**
+     * Garde la raison du dernier arret dans `logs/last-exit.log`, a cote de `main.log` : le fichier
+     * survit aux redemarrages et se lit sans `docker logs`, depuis l'hote, dans le volume monte.
+     */
+    private static void writeLastExit(String reason, Throwable cause) {
+        StringBuilder text = new StringBuilder();
+        text.append(java.time.LocalDateTime.now()).append("  ").append(reason).append('\n');
+        if (cause != null) {
+            text.append("  cause : ").append(cause.getClass().getName());
+            String message = oneLine(cause);
+            if (message != null && !message.isEmpty()) {
+                text.append(" — ").append(message);
+            }
+            text.append('\n');
+        }
+        for (String dir : new String[]{"logs", "/app/logs"}) {
+            try {
+                Path target = Paths.get(dir);
+                if (!Files.isDirectory(target)) {
+                    Files.createDirectories(target);
+                }
+                Files.write(target.resolve("last-exit.log"),
+                        text.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                return;
+            } catch (Exception e) {
+                // best effort : un disque plein ne doit pas empecher la sortie en erreur
+            }
+        }
     }
 
     /**
