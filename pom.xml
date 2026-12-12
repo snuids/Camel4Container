@@ -7,7 +7,7 @@
   <groupId>snuids</groupId>
   <artifactId>camel</artifactId>
   <packaging>jar</packaging>
-  <version>1.5</version>
+  <version>1.6</version>
 
   <name>A Camel Spring Route</name>
 
@@ -48,6 +48,12 @@
 
   <dependencies>
 <!-- CAMEL-->
+    <!-- DSL YAML : sans cette dependance l'image ne charge que le XML Spring, et le
+         chargeur echoue sur NoClassDefFoundError (camel-yaml-io n'est que le dumper). -->
+    <dependency>
+      <groupId>org.apache.camel</groupId>
+      <artifactId>camel-yaml-dsl</artifactId>
+    </dependency>
     <dependency>
       <groupId>org.apache.camel</groupId>
       <artifactId>camel-core</artifactId>
