@@ -1,10 +1,10 @@
 name: Build Docker Container
 
-# La version de l'image est la premiere ligne du message de commit, et rien d'autre : le tag, le
-# label OCI et la variable CAMEL_WORKER_VERSION viennent tous de cette valeur, pour que le module
-# annonce toujours la version de l'image qui tourne.
-#   v1.2                     -> snuids/camel4:v1.2
-#   v1.2 Une phrase derriere -> snuids/camel4:v1.2
+# La version de l'image est le premier mot de la premiere ligne du message de commit, et rien
+# d'autre : le tag, le label OCI et la variable CAMEL_WORKER_VERSION viennent tous de cette valeur,
+# pour que le module annonce toujours la version de l'image qui tourne.
+#   v1.3                     -> snuids/camel4:v1.3
+#   v1.3 Une phrase derriere -> snuids/camel4:v1.3
 #   "juste une phrase"       -> echec, aucune image publiee
 on:
   push:
@@ -22,10 +22,17 @@ jobs:
 
       - name: Extract version
         id: version
+        # Le message passe par une variable d'environnement, jamais par une expansion "${{ }}"
+        # directement dans le script : un message contenant des quotes ou un backtick serait execute.
+        env:
+          COMMIT_MESSAGE: ${{ github.event.head_commit.message }}
         run: |
-          VERSION="$(printf '%s' "${{ github.event.head_commit.message }}" | head -n1 | tr -d '[:space:]')"
+          # Premier mot de la premiere ligne. L'ancien `tr -d '[:space:]'` supprimait *tous* les
+          # espaces, donc "v1.2 Une phrase derriere" devenait "v1.2Unephrasederriere" et la CI
+          # refusait de construire la forme que le README documente.
+          VERSION="$(printf '%s' "$COMMIT_MESSAGE" | head -n1 | awk '{print $1}' | tr -d '[:space:]')"
           if ! printf '%s' "$VERSION" | grep -Eq '^v?[0-9]+\.[0-9]+(\.[0-9]+)?$'; then
-            echo "Premiere ligne du message de commit = '$VERSION' ; une version (v1.2, 1.2, 1.2.3) est attendue." >&2
+            echo "Premier mot du message de commit = '$VERSION' ; une version (v1.3, 1.3, 1.3.4) est attendue." >&2
             exit 1
           fi
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
