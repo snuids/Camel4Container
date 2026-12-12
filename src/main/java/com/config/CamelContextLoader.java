@@ -20,8 +20,11 @@ import javax.management.MBeanServer;
 import javax.management.ObjectName;
 
 import org.apache.camel.CamelContext;
+import org.apache.camel.Exchange;
 import org.apache.camel.ProducerTemplate;
+import org.apache.camel.builder.RouteBuilder;
 import org.apache.camel.component.activemq.ActiveMQComponent;
+import org.apache.camel.spi.RouteController;
 import org.springframework.context.support.ClassPathXmlApplicationContext;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -99,6 +102,7 @@ public class CamelContextLoader {
             camelContext.start();
             if (amq != null) {
                 producerTemplate = camelContext.createProducerTemplate();
+                registerRouteControl(camelContext);
             }
             // Monitor the file for changes
             Path directory = filePath.toAbsolutePath().getParent();
@@ -148,6 +152,114 @@ public class CamelContextLoader {
             // Sortie en erreur : sans code de retour non nul, un `restart: on-failure` ne relance
             // pas le conteneur et un demarrage rate passerait pour un arret normal.
             System.exit(1);
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // Controle des routes : queue ROUTE_CONTROL
+    // ---------------------------------------------------------------------
+
+    // Une seule queue, un selecteur JMS par workflow. Sur une queue, deux consommateurs se
+    // partagent les messages : sans selecteur, une consigne destinee a camel1 pourrait etre
+    // consommee par camel2 puis jetee.
+    private static final String CONTROL_QUEUE = "ROUTE_CONTROL";
+    private static final String CONTROL_ROUTE_ID = "RouteControl";
+    // Une consigne plus vieille que 60 s est ignoree : un arret envoye pendant que le worker
+    // etait arrete ne doit pas s'executer des heures plus tard, a son redemarrage.
+    private static final long CONTROL_MAX_AGE_MS = 60_000L;
+
+    private static void registerRouteControl(CamelContext camelContext) {
+        String workflow = System.getenv("workflow");
+        if (workflow == null || workflow.trim().isEmpty()) {
+            System.out.println("workflow non defini : controle des routes desactive.");
+            return;
+        }
+        String endpoint = "jms:queue:" + CONTROL_QUEUE + "?selector=workflow='" + workflow.trim() + "'";
+        try {
+            camelContext.addRoutes(new RouteBuilder() {
+                @Override
+                public void configure() {
+                    from(endpoint)
+                            .routeId(CONTROL_ROUTE_ID)
+                            .process(exchange -> handleControl(camelContext, exchange));
+                }
+            });
+            System.out.println("Controle des routes actif : " + CONTROL_QUEUE
+                    + " (workflow=" + workflow.trim() + ")");
+        } catch (Exception e) {
+            e.printStackTrace();
+            System.out.println("WARN: route de controle non enregistree, les arrets par la file"
+                    + " ne fonctionneront pas.");
+        }
+    }
+
+    private static void handleControl(CamelContext camelContext, Exchange exchange) {
+        String body = exchange.getIn().getBody(String.class);
+        Long stamped = exchange.getIn().getHeader("JMSTimestamp", Long.class);
+        if (stamped == null) {
+            stamped = exchange.getIn().getHeader("timestamp", Long.class);
+        }
+        try {
+            long age = stamped == null ? 0L : System.currentTimeMillis() - stamped;
+            if (age > CONTROL_MAX_AGE_MS) {
+                System.out.println("Consigne ignoree : emise il y a " + (age / 1000)
+                        + " s (limite " + (CONTROL_MAX_AGE_MS / 1000) + " s).");
+                return;
+            }
+
+            ObjectMapper objectMapper = new ObjectMapper();
+            Map<?, ?> order = objectMapper.readValue(body, Map.class);
+            Object routeIdValue = order.get("routeId");
+            Object actionValue = order.get("action");
+            String routeId = routeIdValue == null ? "" : routeIdValue.toString().trim();
+            String action = actionValue == null ? "" : actionValue.toString().trim().toLowerCase();
+
+            if (routeId.isEmpty()) {
+                System.out.println("Consigne ignoree : routeId absent.");
+                return;
+            }
+            // Le runner refuse de piloter sa propre route de controle : l'arreter supprimerait le
+            // seul moyen de redemarrer autre chose ensuite.
+            if (CONTROL_ROUTE_ID.equals(routeId)) {
+                System.out.println("Consigne refusee : " + CONTROL_ROUTE_ID + " ne se pilote pas.");
+                return;
+            }
+            if (camelContext.getRoute(routeId) == null) {
+                System.out.println("Consigne ignoree : route inconnue '" + routeId + "'.");
+                return;
+            }
+
+            RouteController controller = camelContext.getRouteController();
+            switch (action) {
+                case "start":
+                    controller.startRoute(routeId);
+                    break;
+                case "stop":
+                    controller.stopRoute(routeId, 30, TimeUnit.SECONDS, false);
+                    break;
+                case "suspend":
+                    controller.suspendRoute(routeId);
+                    break;
+                case "resume":
+                    controller.resumeRoute(routeId);
+                    break;
+                default:
+                    System.out.println("Consigne ignoree : action inconnue '" + action
+                            + "' (attendu start, stop, suspend, resume).");
+                    return;
+            }
+            System.out.println("Route " + routeId + " : " + action + " (demande via "
+                    + CONTROL_QUEUE + ")");
+
+            // Republie le statut tout de suite : l'interface voit le changement sans attendre le
+            // tour suivant de la boucle (5 s).
+            MBeanServer mBeanServer = camelContext.getManagementStrategy()
+                    .getManagementAgent().getMBeanServer();
+            if ((mBeanServer != null) && (producerTemplate != null)) {
+                computeRouteStatus(mBeanServer);
+            }
+        } catch (Exception e) {
+            e.printStackTrace();
         }
     }
 

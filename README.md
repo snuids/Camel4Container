@@ -6,16 +6,16 @@ dans l'image : c'est le fichier monté qui décrit le travail du worker.
 
 ```sh
 docker run --rm -v /data/nyx/camels/camelworker1/camel-context.xml:/app/camel-context.xml \
-  snuids/camel4:v1.4
+  snuids/camel4:v1.5
 ```
 
 ## Version
 
-**Une seule version, partout : `v1.4`.**
+**Une seule version, partout : `v1.5`.**
 
 | où | comment |
 |---|---|
-| tag de l'image | `snuids/camel4:v1.4`, pris dans la **première ligne** du message de commit |
+| tag de l'image | `snuids/camel4:v1.5`, pris dans la **première ligne** du message de commit |
 | label OCI | `org.opencontainers.image.version`, posé à la construction |
 | variable d'environnement | `CAMEL_WORKER_VERSION`, même valeur, surchargeable par le compose |
 | lifesign | la route `ModuleInfo` publie `CAMEL_WORKER_VERSION` dans `NYX_MODULE_INFO` |
@@ -27,10 +27,10 @@ construction (le tag) et laisse le compose suivre :
 
 ```yaml
   camelworker1:
-    image: snuids/camel4:v1.4
+    image: snuids/camel4:v1.5
     environment:
       - workflow=CamelWorker1
-      - CAMEL_WORKER_VERSION=v1.4   # même valeur que le tag
+      - CAMEL_WORKER_VERSION=v1.5   # même valeur que le tag
 ```
 
 ## Dépendances
@@ -47,8 +47,8 @@ version que la LTS embarque.
 ## Construire
 
 ```sh
-docker build --build-arg VERSION=v1.4 --build-arg REVISION=$(git rev-parse --short HEAD) \
-  -t snuids/camel4:v1.4 .
+docker build --build-arg VERSION=v1.5 --build-arg REVISION=$(git rev-parse --short HEAD) \
+  -t snuids/camel4:v1.5 .
 ```
 
 La CI (`.github/workflows/build-container.yml`) fait exactement cela : elle prend le premier mot de
@@ -57,6 +57,39 @@ avec les deux arguments et pousse l'image.
 
 Le jar est toujours `target/app.jar` (nom fixe, `<finalName>app</finalName>`) : le `Dockerfile` ne
 dépend pas du numéro de version.
+
+## Contrôle des routes (queue `ROUTE_CONTROL`)
+
+Chaque worker consomme la queue `ROUTE_CONTROL` avec un **sélecteur JMS** `workflow='<workflow>'` :
+sur une queue, deux consommateurs se partagent les messages, donc sans sélecteur une consigne
+destinée à camel1 pourrait être lue par camel2 puis jetée. Corps attendu (JSON) :
+
+```json
+{"routeId": "PLCLOG1", "action": "stop"}
+```
+
+`action` ∈ `stop`, `start`, `suspend`, `resume`. L'action passe par le `RouteController` du
+contexte, pas par le composant `controlbus` (qui n'est plus dans `camel-core`).
+
+Garde-fous :
+
+- une consigne dont l'entête `timestamp` a plus de **60 s** est ignorée — un arrêt émis pendant
+  que le worker était arrêté ne doit pas s'exécuter des heures plus tard, à son redémarrage ;
+- la route `RouteControl` ne peut pas se piloter elle-même (l'arrêter supprimerait le seul moyen
+  de redémarrer autre chose) ;
+- `routeId` inconnu ou `action` inconnue : consigne jetée avec une ligne de journal, jamais de
+  boucle de redelivery ;
+- le statut des routes est republié aussitôt, sans attendre le tour de 5 s.
+
+**L'état n'est pas persistant** : au redémarrage du conteneur, toutes les routes repartent
+`Started`. Un `stop` est donc une action d'exploitation, pas une configuration.
+
+Côté interface, l'écran Monitor publie sur cette file par `POST /api/v1/sendmessage`
+(`destination: /queue/ROUTE_CONTROL`, en-tête `workflow`, corps ci-dessus). Le rest n'autorise
+cette destination qu'aux comptes **administrateurs**, comme toute destination hors de sa liste
+blanche.
+
+
 
 ## Ce que fait le chargeur
 
