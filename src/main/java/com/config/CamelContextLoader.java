@@ -1,6 +1,8 @@
 package com.config;
 
+import java.nio.file.DirectoryStream;
 import java.nio.file.FileSystems;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.nio.file.StandardWatchEventKinds;
@@ -20,6 +22,10 @@ import javax.management.MBeanServer;
 import javax.management.ObjectName;
 
 import org.apache.camel.CamelContext;
+import org.apache.camel.RoutesBuilder;
+import org.apache.camel.dsl.yaml.YamlRoutesBuilderLoader;
+import org.apache.camel.spi.Resource;
+import org.apache.camel.support.ResourceHelper;
 import org.apache.camel.Exchange;
 import org.apache.camel.ProducerTemplate;
 import org.apache.camel.builder.RouteBuilder;
@@ -97,7 +103,15 @@ public class CamelContextLoader {
             System.out.println("Camel context stopped.");
         }, "camel-shutdown"));
 
+        // Routes en YAML (`.camel.yaml`), celles que Kaoto edite, chargees dans le MEME
+        // CamelContext que le XML Spring : une route YAML voit donc le composant jms declare en
+        // <bean> dans le XML. Repertoire : ROUTES_DIR, sinon `routes/` a cote du fichier XML,
+        // sinon /app/routes. Absent, seules les routes XML sont chargees (comportement d'avant).
+        Path routesDir = routesDirectory(filePath);
+
         try {
+            loadYamlRoutes(camelContext, routesDir);
+
             // Start the Camel context
             camelContext.start();
             if (amq != null) {
@@ -117,6 +131,15 @@ public class CamelContextLoader {
                     StandardWatchEventKinds.ENTRY_MODIFY,
                     StandardWatchEventKinds.ENTRY_CREATE,
                     StandardWatchEventKinds.ENTRY_DELETE);
+            // Un fichier YAML modifie relance le conteneur, comme le fait deja le XML.
+            if (Files.isDirectory(routesDir)) {
+                routesDir.register(watchService,
+                        StandardWatchEventKinds.ENTRY_MODIFY,
+                        StandardWatchEventKinds.ENTRY_CREATE,
+                        StandardWatchEventKinds.ENTRY_DELETE);
+                System.out.println("Watching YAML routes in " + routesDir);
+            }
+
             System.out.println("Camel context started...");
             MBeanServer mBeanServer = camelContext.getManagementStrategy().getManagementAgent().getMBeanServer();
             String fileName = filePath.getFileName().toString();
@@ -132,7 +155,10 @@ public class CamelContextLoader {
                         if (event.kind() == StandardWatchEventKinds.OVERFLOW) {
                             continue;
                         }
-                        if (event.context().toString().equals(fileName)) {
+                        String changed = event.context().toString();
+                        boolean isYaml = (changed.endsWith(".yaml") || changed.endsWith(".yml"))
+                                && ((Path) key.watchable()).equals(routesDir.toAbsolutePath());
+                        if (changed.equals(fileName) || isYaml) {
                             System.out.println("File " + filePath + " changed (" + event.kind()
                                     + "), stopping to reload the routes.");
                             // Ferme le contexte avant de sortir pour que Camel arrete ses routes
@@ -261,6 +287,59 @@ public class CamelContextLoader {
         } catch (Exception e) {
             e.printStackTrace();
         }
+    }
+
+    /** `ROUTES_DIR`, sinon `routes/` a cote du fichier XML, sinon /app/routes. */
+    private static Path routesDirectory(Path xmlFile) {
+        String configured = System.getenv("ROUTES_DIR");
+        if (configured != null && !configured.isBlank()) {
+            return Paths.get(configured).toAbsolutePath();
+        }
+        Path sibling = xmlFile.toAbsolutePath().getParent();
+        if (sibling != null && Files.isDirectory(sibling.resolve("routes"))) {
+            return sibling.resolve("routes");
+        }
+        return Paths.get("/app/routes").toAbsolutePath();
+    }
+
+    /**
+     * Charge les `*.camel.yaml` du repertoire dans le contexte deja construit par le XML Spring.
+     * Renvoie le nombre de fichiers lus. Une erreur ici doit arreter le demarrage : un worker qui
+     * demarre sans ses routes YAML renvoie OK a `docker ps` et ne consomme rien.
+     */
+    private static int loadYamlRoutes(CamelContext camelContext, Path routesDir) throws Exception {
+        if (routesDir == null || !Files.isDirectory(routesDir)) {
+            System.out.println("Pas de repertoire de routes YAML (" + routesDir + ") : seules les routes XML sont chargees.");
+            return 0;
+        }
+
+        List<Resource> resources = new ArrayList<>();
+        try (DirectoryStream<Path> stream = Files.newDirectoryStream(routesDir, "*.{yaml,yml}")) {
+            for (Path file : stream) {
+                resources.add(ResourceHelper.resolveResource(camelContext, file.toUri().toString()));
+            }
+        }
+        if (resources.isEmpty()) {
+            System.out.println("Repertoire " + routesDir + " vide : seules les routes XML sont chargees.");
+            return 0;
+        }
+
+        // camel-yaml-dsl doit etre dans l'image : sans lui, cette classe n'existe pas et le
+        // demarrage echoue sur NoClassDefFoundError plutot que de perdre les routes en silence.
+        YamlRoutesBuilderLoader loader = new YamlRoutesBuilderLoader();
+        loader.setCamelContext(camelContext);
+        loader.start();
+        try {
+            for (Resource resource : resources) {
+                RoutesBuilder builder = loader.loadRoutesBuilder(resource);
+                camelContext.addRoutes(builder);
+                System.out.println("YAML route chargee : " + resource.getLocation());
+            }
+        } finally {
+            loader.stop();
+        }
+        System.out.println(resources.size() + " fichier(s) YAML charge(s) depuis " + routesDir);
+        return resources.size();
     }
 
     private static void stopProducerTemplate() {
