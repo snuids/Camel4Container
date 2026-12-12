@@ -6,16 +6,16 @@ dans l'image : c'est le fichier monté qui décrit le travail du worker.
 
 ```sh
 docker run --rm -v /data/nyx/camels/camelworker1/camel-context.xml:/app/camel-context.xml \
-  snuids/camel4:v1.3
+  snuids/camel4:v1.4
 ```
 
 ## Version
 
-**Une seule version, partout : `v1.3`.**
+**Une seule version, partout : `v1.4`.**
 
 | où | comment |
 |---|---|
-| tag de l'image | `snuids/camel4:v1.3`, pris dans la **première ligne** du message de commit |
+| tag de l'image | `snuids/camel4:v1.4`, pris dans la **première ligne** du message de commit |
 | label OCI | `org.opencontainers.image.version`, posé à la construction |
 | variable d'environnement | `CAMEL_WORKER_VERSION`, même valeur, surchargeable par le compose |
 | lifesign | la route `ModuleInfo` publie `CAMEL_WORKER_VERSION` dans `NYX_MODULE_INFO` |
@@ -27,17 +27,28 @@ construction (le tag) et laisse le compose suivre :
 
 ```yaml
   camelworker1:
-    image: snuids/camel4:v1.3
+    image: snuids/camel4:v1.4
     environment:
       - workflow=CamelWorker1
-      - CAMEL_WORKER_VERSION=v1.3   # même valeur que le tag
+      - CAMEL_WORKER_VERSION=v1.4   # même valeur que le tag
 ```
+
+## Dépendances
+
+| quoi | version | pourquoi |
+|---|---|---|
+| Apache Camel | `4.22.3` (LTS) | support jusqu'en août 2027, Java 17/21/25 |
+| Jackson | `2.22.4` | celle qu'embarque Camel 4.22.3 (`jackson-bom` importé) |
+| Log4j 2 | `2.25.4` | version de `camel-parent` 4.22.3, pour ne pas mélanger `api` et `impl` |
+
+Le `camel-bom` ne gère que les artefacts Camel : Jackson et Log4j sont déclarés séparément, avec la
+version que la LTS embarque.
 
 ## Construire
 
 ```sh
-docker build --build-arg VERSION=v1.3 --build-arg REVISION=$(git rev-parse --short HEAD) \
-  -t snuids/camel4:v1.3 .
+docker build --build-arg VERSION=v1.4 --build-arg REVISION=$(git rev-parse --short HEAD) \
+  -t snuids/camel4:v1.4 .
 ```
 
 La CI (`.github/workflows/build-container.yml`) fait exactement cela : elle prend le premier mot de
