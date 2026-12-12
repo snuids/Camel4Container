@@ -21,12 +21,17 @@ import javax.management.ObjectName;
 
 import org.apache.camel.CamelContext;
 import org.apache.camel.ProducerTemplate;
+import org.apache.camel.component.activemq.ActiveMQComponent;
 import org.springframework.context.support.ClassPathXmlApplicationContext;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 
 
 public class CamelContextLoader {
+
+    // Un seul ProducerTemplate pour toute la duree de vie du processus : en creer un a chaque tour
+    // (toutes les 5 s) ouvrait un producer sur le broker sans jamais le liberer.
+    private static volatile ProducerTemplate producerTemplate;
 
     public static void main(String[] args) {
         if (args.length < 1) {
@@ -50,57 +55,115 @@ public class CamelContextLoader {
         Path filePath = Paths.get(args[0]);
 
         // Load the Spring context from the external XML file
-        ClassPathXmlApplicationContext applicationContext
+        final ClassPathXmlApplicationContext applicationContext
                 = new ClassPathXmlApplicationContext(path);
 
         // Get the Camel context from the Spring context
         CamelContext camelContext = applicationContext.getBean(CamelContext.class);
-        org.apache.camel.component.activemq.ActiveMQComponent amq = applicationContext.getBean(org.apache.camel.component.activemq.ActiveMQComponent.class);
+
+        // Le bean jms est optionnel : ce chargeur ne doit pas exiger ActiveMQ pour demarrer un
+        // contexte qui ne parle qu'a des fichiers, un timer ou du FTP. L'ancien getBean(...) levait
+        // NoSuchBeanDefinitionException sur tout contexte monte sans ActiveMQComponent.
+        ActiveMQComponent amq = null;
+        Map<String, ActiveMQComponent> amqComponents
+                = applicationContext.getBeansOfType(ActiveMQComponent.class);
+        if (amqComponents.size() == 1) {
+            amq = amqComponents.values().iterator().next();
+        } else if (amqComponents.size() > 1) {
+            // Plusieurs composants JMS : impossible de choisir lequel publie le statut, on le dit
+            // et on continue sans statut plutot que d'echouer au demarrage.
+            System.out.println("WARN: " + amqComponents.size()
+                    + " beans ActiveMQComponent trouves ; statut des routes non publie (un seul attendu).");
+        } else {
+            System.out.println("Pas de bean ActiveMQComponent dans le contexte : "
+                    + "le statut des routes ne sera pas publie.");
+        }
+
+        // Arret propre. `new ClassPathXmlApplicationContext(...)` n'enregistre aucun shutdown hook :
+        // sur `docker stop` la JVM mourait sans fermer le contexte, donc sans arreter les routes ni
+        // liberer les consommateurs JMS. Le `close()` du finally ne s'executait jamais a cause de
+        // la boucle infinie.
+        Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+            System.out.println("Stopping Camel context...");
+            stopProducerTemplate();
+            try {
+                applicationContext.close();
+            } catch (Exception e) {
+                e.printStackTrace();
+            }
+            System.out.println("Camel context stopped.");
+        }, "camel-shutdown"));
 
         try {
             // Start the Camel context
             camelContext.start();
+            if (amq != null) {
+                producerTemplate = camelContext.createProducerTemplate();
+            }
             // Monitor the file for changes
+            Path directory = filePath.toAbsolutePath().getParent();
+            if (directory == null) {
+                throw new IllegalArgumentException("Cannot watch " + filePath + ": no parent directory");
+            }
             WatchService watchService = FileSystems.getDefault().newWatchService();
-            filePath.getParent().register(watchService, StandardWatchEventKinds.ENTRY_MODIFY);
+            // ENTRY_CREATE et ENTRY_DELETE en plus de ENTRY_MODIFY : un editeur qui ecrit puis
+            // renomme (sed -i, vim, remplacement de ConfigMap) ne produit aucun ENTRY_MODIFY sur
+            // l'ancien inode, donc les nouvelles routes n'etaient jamais prises en compte.
+            directory.register(watchService,
+                    StandardWatchEventKinds.ENTRY_MODIFY,
+                    StandardWatchEventKinds.ENTRY_CREATE,
+                    StandardWatchEventKinds.ENTRY_DELETE);
             System.out.println("Camel context started...");
             MBeanServer mBeanServer = camelContext.getManagementStrategy().getManagementAgent().getMBeanServer();
+            String fileName = filePath.getFileName().toString();
             while (true) {
 
-                if ((mBeanServer != null) && (amq != null)) {
-                    computeRouteStatus(mBeanServer, amq);
+                if ((mBeanServer != null) && (producerTemplate != null)) {
+                    computeRouteStatus(mBeanServer);
                 }
 
                 WatchKey key = watchService.poll(5, TimeUnit.SECONDS);
                 if (key != null) {
                     for (WatchEvent<?> event : key.pollEvents()) {
-                        if (event.kind() == StandardWatchEventKinds.ENTRY_MODIFY
-                                && event.context().toString().equals(filePath.getFileName().toString())) {
-                            System.out.println("File " + filePath + " has changed.");
+                        if (event.kind() == StandardWatchEventKinds.OVERFLOW) {
+                            continue;
+                        }
+                        if (event.context().toString().equals(fileName)) {
+                            System.out.println("File " + filePath + " changed (" + event.kind()
+                                    + "), stopping to reload the routes.");
+                            // Ferme le contexte avant de sortir pour que Camel arrete ses routes
+                            // proprement ; le conteneur redemarre ensuite avec le nouveau fichier.
+                            stopProducerTemplate();
+                            applicationContext.close();
                             System.exit(1);
-                            // Handle the file change (e.g., reload the context)
                         }
                     }
                     key.reset();
                 }
 
                 System.out.println("Sleeping...");
-                //Thread.sleep(5000);
             }
-            // Keep the application running for a while to process routes
-            //Thread.sleep(5000);
-
-            // Stop the Camel context
-            //camelContext.stop();
         } catch (Exception e) {
             e.printStackTrace();
-        } finally {
-            // Close the Spring context
-            applicationContext.close();
+            // Sortie en erreur : sans code de retour non nul, un `restart: on-failure` ne relance
+            // pas le conteneur et un demarrage rate passerait pour un arret normal.
+            System.exit(1);
         }
     }
 
-    public static List<Map<String, Object>> computeRouteStatus(MBeanServer mBeanServer, org.apache.camel.component.activemq.ActiveMQComponent amq) {
+    private static void stopProducerTemplate() {
+        ProducerTemplate template = producerTemplate;
+        producerTemplate = null;
+        if (template != null) {
+            try {
+                template.stop();
+            } catch (Exception e) {
+                e.printStackTrace();
+            }
+        }
+    }
+
+    public static List<Map<String, Object>> computeRouteStatus(MBeanServer mBeanServer) {
         List<Map<String, Object>> routesList = new ArrayList<>();
 
         try {
@@ -120,8 +183,10 @@ public class CamelContextLoader {
                             continue;
                         }
                         Object attributeValue = mBeanServer.getAttribute(route, attributeInfo.getName());
-                        if (attributeValue != null && !attributeValue.toString().equals("")
-                                && !attributeValue.toString().equals("false")) {
+                        // Seules les valeurs absentes sont ecartees : filtrer aussi les "false"
+                        // sortait `Started=false` du payload, donc une route arretee devenait
+                        // invisible au lieu d'etre signalee comme arretee.
+                        if (attributeValue != null && !attributeValue.toString().isEmpty()) {
                             routeAttributes.put(attributeInfo.getName(), attributeValue);
                         }
 
@@ -130,17 +195,19 @@ public class CamelContextLoader {
                     }
                 }
 
-                
+
 
                 routesList.add(routeAttributes);
             }
             ObjectMapper objectMapper = new ObjectMapper();
             String jsonString = objectMapper.writeValueAsString(routesList);
             //        System.out.println("Routes JSON: " + jsonString);
-            ProducerTemplate producerTemplate = amq.getCamelContext().createProducerTemplate();
-            //producerTemplate.sendBody("jms:topic:ROUTE_STATUS", jsonString);
+            ProducerTemplate template = producerTemplate;
+            if (template == null) {
+                return routesList;
+            }
             Map<String,Object> headers = new HashMap<>();
-            
+
             if (System.getenv().containsKey("workflow")) {
                 headers.put("workflow", System.getenv().get("workflow"));
             }
@@ -153,7 +220,7 @@ public class CamelContextLoader {
             else{
                 headers.put("serverId", "serverId not found.");
             }
-            producerTemplate.sendBodyAndHeaders("jms:topic:ROUTE_STATUS", jsonString, headers);
+            template.sendBodyAndHeaders("jms:topic:ROUTE_STATUS", jsonString, headers);
 
         } catch (Exception e) {
             e.printStackTrace();

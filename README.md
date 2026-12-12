@@ -6,16 +6,16 @@ dans l'image : c'est le fichier monté qui décrit le travail du worker.
 
 ```sh
 docker run --rm -v /data/nyx/camels/camelworker1/camel-context.xml:/app/camel-context.xml \
-  snuids/camel4:v1.2
+  snuids/camel4:v1.3
 ```
 
 ## Version
 
-**Une seule version, partout : `v1.2`.**
+**Une seule version, partout : `v1.3`.**
 
 | où | comment |
 |---|---|
-| tag de l'image | `snuids/camel4:v1.2`, pris dans la **première ligne** du message de commit |
+| tag de l'image | `snuids/camel4:v1.3`, pris dans la **première ligne** du message de commit |
 | label OCI | `org.opencontainers.image.version`, posé à la construction |
 | variable d'environnement | `CAMEL_WORKER_VERSION`, même valeur, surchargeable par le compose |
 | lifesign | la route `ModuleInfo` publie `CAMEL_WORKER_VERSION` dans `NYX_MODULE_INFO` |
@@ -27,22 +27,22 @@ construction (le tag) et laisse le compose suivre :
 
 ```yaml
   camelworker1:
-    image: snuids/camel4:v1.2
+    image: snuids/camel4:v1.3
     environment:
       - workflow=CamelWorker1
-      - CAMEL_WORKER_VERSION=v1.2   # même valeur que le tag
+      - CAMEL_WORKER_VERSION=v1.3   # même valeur que le tag
 ```
 
 ## Construire
 
 ```sh
-docker build --build-arg VERSION=v1.2 --build-arg REVISION=$(git rev-parse --short HEAD) \
-  -t snuids/camel4:v1.2 .
+docker build --build-arg VERSION=v1.3 --build-arg REVISION=$(git rev-parse --short HEAD) \
+  -t snuids/camel4:v1.3 .
 ```
 
-La CI (`.github/workflows/build-container.yml`) fait exactement cela : elle prend la première ligne
-du message de commit, refuse de construire si ce n'est pas une version, construit avec les deux
-arguments et pousse l'image.
+La CI (`.github/workflows/build-container.yml`) fait exactement cela : elle prend le premier mot de
+la première ligne du message de commit, refuse de construire si ce n'est pas une version, construit
+avec les deux arguments et pousse l'image.
 
 Le jar est toujours `target/app.jar` (nom fixe, `<finalName>app</finalName>`) : le `Dockerfile` ne
 dépend pas du numéro de version.
@@ -51,5 +51,11 @@ dépend pas du numéro de version.
 
 `com.config.CamelContextLoader` démarre le contexte Spring/Camel, puis boucle toutes les 5 secondes :
 il publie l'état des routes sur `jms:topic:ROUTE_STATUS` (avec les en-têtes `workflow` et `serverId`).
-Si le `camel-context.xml` monté est modifié, il s'arrête volontairement (`System.exit(1)`) pour que
-le conteneur redémarre avec les nouvelles routes.
+La publication demande un bean `ActiveMQComponent` dans le `camel-context.xml` monté ; sans ce bean
+le contexte démarre quand même et le statut n'est simplement pas publié.
+
+Si le `camel-context.xml` monté est modifié (ou remplacé — beaucoup d'éditeurs écrivent puis
+renomment, d'où la surveillance de `ENTRY_MODIFY`, `ENTRY_CREATE` et `ENTRY_DELETE`), il ferme le
+contexte pour arrêter les routes proprement et sort en `1`, pour que le conteneur redémarre avec les
+nouvelles routes. Un arrêt du conteneur (`docker stop`) passe par un shutdown hook qui ferme le
+contexte ; un démarrage raté sort aussi en `1` pour qu'un `restart: on-failure` le relance.

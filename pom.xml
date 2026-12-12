@@ -7,7 +7,7 @@
   <groupId>snuids</groupId>
   <artifactId>camel</artifactId>
   <packaging>jar</packaging>
-  <version>1.2</version>
+  <version>1.3</version>
 
   <name>A Camel Spring Route</name>
 
@@ -25,6 +25,17 @@
         <groupId>org.apache.camel</groupId>
         <artifactId>camel-bom</artifactId>
         <version>4.10.0</version>
+        <scope>import</scope>
+        <type>pom</type>
+      </dependency>
+      <!-- Le camel-bom ne gere que les artefacts Camel : il ne porte pas jackson-databind. Sans cet
+           import, declarer jackson sans <version> casse la lecture du POM. La version est celle que
+           Camel 4.10.0 embarque (camel-parent : jackson2-version=2.18.2) ; forcer 2.13.3 comme avant
+           rétrogradait Jackson sous le BOM, avec CVE-2022-42003 et CVE-2022-42004. -->
+      <dependency>
+        <groupId>com.fasterxml.jackson</groupId>
+        <artifactId>jackson-bom</artifactId>
+        <version>2.18.2</version>
         <scope>import</scope>
         <type>pom</type>
       </dependency>
@@ -98,10 +109,6 @@
       <groupId>org.apache.camel</groupId>
       <artifactId>camel-jetty</artifactId>
     </dependency>    
-    <dependency>
-      <groupId>org.apache.camel</groupId>
-      <artifactId>camel-quartz</artifactId>  
-    </dependency>
 
 <!-- OTHER-->
     <dependency>
@@ -112,7 +119,8 @@
     <dependency>
       <groupId>com.fasterxml.jackson.core</groupId>
       <artifactId>jackson-databind</artifactId>
-      <version>2.13.3</version>
+      <!-- Pas de <version> : le camel-bom 4.10.0 importe jackson-bom 2.18.2. La version forcee a
+           2.13.3 rétrogradait Jackson sous le BOM, avec CVE-2022-42003 et CVE-2022-42004. -->
   </dependency>
 
 <!-- LOG-->    
