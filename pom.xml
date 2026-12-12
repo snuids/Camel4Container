@@ -48,6 +48,13 @@
 
   <dependencies>
 <!-- CAMEL-->
+    <!-- DSL YAML : sans cette dependance l'image ne charge que le XML Spring, et le
+         chargeur echoue sur NoClassDefFoundError (camel-yaml-io n'est que le dumper). -->
+    <dependency>
+      <groupId>org.apache.camel</groupId>
+      <artifactId>camel-yaml-dsl</artifactId>
+      <version>${camel.version}</version>
+    </dependency>
     <dependency>
       <groupId>org.apache.camel</groupId>
       <artifactId>camel-core</artifactId>
