@@ -6,16 +6,16 @@ dans l'image : c'est le fichier monté qui décrit le travail du worker.
 
 ```sh
 docker run --rm -v /data/nyx/camels/camelworker1/camel-context.xml:/app/camel-context.xml \
-  snuids/camel4:v1.5
+  snuids/camel4:v1.6
 ```
 
 ## Version
 
-**Une seule version, partout : `v1.5`.**
+**Une seule version, partout : `v1.6`.**
 
 | où | comment |
 |---|---|
-| tag de l'image | `snuids/camel4:v1.5`, pris dans la **première ligne** du message de commit |
+| tag de l'image | `snuids/camel4:v1.6`, pris dans la **première ligne** du message de commit |
 | label OCI | `org.opencontainers.image.version`, posé à la construction |
 | variable d'environnement | `CAMEL_WORKER_VERSION`, même valeur, surchargeable par le compose |
 | lifesign | la route `ModuleInfo` publie `CAMEL_WORKER_VERSION` dans `NYX_MODULE_INFO` |
@@ -27,10 +27,10 @@ construction (le tag) et laisse le compose suivre :
 
 ```yaml
   camelworker1:
-    image: snuids/camel4:v1.5
+    image: snuids/camel4:v1.6
     environment:
       - workflow=CamelWorker1
-      - CAMEL_WORKER_VERSION=v1.5   # même valeur que le tag
+      - CAMEL_WORKER_VERSION=v1.6   # même valeur que le tag
 ```
 
 ## Dépendances
@@ -47,8 +47,8 @@ version que la LTS embarque.
 ## Construire
 
 ```sh
-docker build --build-arg VERSION=v1.5 --build-arg REVISION=$(git rev-parse --short HEAD) \
-  -t snuids/camel4:v1.5 .
+docker build --build-arg VERSION=v1.6 --build-arg REVISION=$(git rev-parse --short HEAD) \
+  -t snuids/camel4:v1.6 .
 ```
 
 La CI (`.github/workflows/build-container.yml`) fait exactement cela : elle prend le premier mot de
@@ -90,6 +90,21 @@ cette destination qu'aux comptes **administrateurs**, comme toute destination ho
 blanche.
 
 
+
+## Routes YAML (`*.camel.yaml`, Kaoto)
+
+Les routes peuvent aussi être écrites en YAML — le format que Kaoto édite — et sont chargées dans
+le **même** `CamelContext` que le XML Spring : une route YAML voit donc les `<bean>` déclarés dans
+le XML (le composant `jms`, en particulier), puisqu'elle les résout par leur nom.
+
+- répertoire : `ROUTES_DIR`, sinon `routes/` à côté du fichier XML, sinon `/app/routes`. Absent ou
+  vide, seules les routes XML sont chargées — comportement d'avant ;
+- `camel-yaml-dsl` est la dépendance qui apporte le loader ; `camel-yaml-io` seul ne fait que
+  sérialiser, et l'image échouerait sur `NoClassDefFoundError` ;
+- un fichier YAML modifié relance le conteneur comme le fait le XML : Camel n'a pas de rechargement
+  de routes ici, et le compose est en `restart: always` ;
+- une erreur de chargement arrête le démarrage : un worker qui démarre sans ses routes YAML répond
+  `OK` à `docker ps` et ne consomme rien.
 
 ## Ce que fait le chargeur
 
