@@ -14,7 +14,9 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 
 import javax.management.MBeanAttributeInfo;
 import javax.xml.parsers.DocumentBuilderFactory;
@@ -29,8 +31,10 @@ import org.apache.camel.RoutesBuilder;
 import org.apache.camel.builder.RouteBuilder;
 import org.apache.camel.component.activemq.ActiveMQComponent;
 import org.apache.camel.dsl.yaml.YamlRoutesBuilderLoader;
+import org.apache.camel.spi.CamelEvent;
 import org.apache.camel.spi.Resource;
 import org.apache.camel.spi.RouteController;
+import org.apache.camel.support.EventNotifierSupport;
 import org.apache.camel.support.ResourceHelper;
 import org.springframework.context.support.ClassPathXmlApplicationContext;
 import org.w3c.dom.Document;
@@ -217,6 +221,11 @@ public class CamelContextLoader {
         try {
             // Start the Camel context
             phase = "demarrage du contexte Camel";
+            // Un bug dans une expression (js ou java) ne tue pas le processus : Camel ecrit un
+            // `Failed delivery` par echange, avec la pile complete et la table d'historique. Sur
+            // une route qui bat toutes les secondes le message se noie, et rien ne resume l'etat.
+            // Ce notifier tire une ligne de la premiere erreur de chaque route.
+            camelContext.getManagementStrategy().addEventNotifier(new RouteErrorNotifier());
             camelContext.start();
             if (amq != null) {
                 producerTemplate = camelContext.createProducerTemplate();
@@ -507,6 +516,120 @@ public class CamelContextLoader {
         }
         System.out.println("CHECK KO : " + refused + " refus — ce worker ne demarrerait pas.");
         System.exit(1);
+    }
+
+    // ---------------------------------------------------------------------
+    // Bugs dans une expression de route : une ligne, une fois, dans un fichier
+    // ---------------------------------------------------------------------
+
+    /**
+     * Un bug dans le code js ou java d'une route ne fait pas sortir le processus : chaque echange
+     * echoue, Camel ecrit un `Failed delivery` complet (pile + table d'historique) et la route
+     * continue de battre. Sur une route a 1 s, le vrai message est noye et le compteur d'echecs
+     * n'apparait que dans ROUTE_STATUS.
+     *
+     * Ce notifier dit la premiere erreur de chaque route en une ligne, la garde dans
+     * `logs/route-errors.log` (lisible depuis l'hote, comme last-exit.log), puis se tait — en
+     * rappelant son compte tous les 100 echecs pour qu'un bug durable reste visible sans noyer
+     * le log. La cle de deduplication est (route, resume de l'erreur) : deux routes fautives
+     * differentes parlent separement, une meme erreur repetee ne parle qu'une fois.
+     */
+    static final class RouteErrorNotifier extends EventNotifierSupport {
+
+        private final Map<String, AtomicLong> compteurs = new ConcurrentHashMap<>();
+        private final Set<String> dejaVues = ConcurrentHashMap.newKeySet();
+
+        @Override
+        public void notify(CamelEvent event) {
+            if (!(event instanceof CamelEvent.ExchangeFailedEvent)) {
+                return;
+            }
+            Exchange exchange = ((CamelEvent.ExchangeFailedEvent) event).getExchange();
+            Throwable error = exchange.getException();
+            if (error == null) {
+                error = exchange.getProperty(Exchange.EXCEPTION_CAUGHT, Throwable.class);
+            }
+            if (error == null) {
+                return;   // echec sans exception (rollback, rejet) : rien a raconter
+            }
+            // Une publication de statut qui echoue part du chargeur, pas d'une route : sans ce
+            // libelle, la ligne dit `route=?` et ne mene nulle part.
+            String routeId = exchange.getFromRouteId() == null
+                    ? "(hors route, envoi direct du chargeur)" : exchange.getFromRouteId();
+            String etape = exchange.getProperty(Exchange.FAILURE_ENDPOINT, String.class);
+            if (etape == null && exchange.getFromEndpoint() != null) {
+                etape = exchange.getFromEndpoint().getEndpointUri();
+            }
+            String resume = resumeErreur(error);
+            String cle = routeId + " | " + resume;
+            long compte = compteurs.computeIfAbsent(cle, k -> new AtomicLong()).incrementAndGet();
+            if (dejaVues.add(cle)) {
+                annonce("PREMIERE ERREUR DE ROUTE : route=" + routeId
+                        + " etape=" + etape + " — " + resume);
+            } else if (rappelAttendu(compte)) {
+                annonce("ERREUR PERSISTANTE : route=" + routeId + " — " + resume
+                        + " (" + compte + " echecs)");
+            }
+        }
+
+        @Override
+        public boolean isEnabled(CamelEvent event) {
+            return event instanceof CamelEvent.ExchangeFailedEvent;
+        }
+
+        /**
+         * Une boucle serree peut produire des milliers d'echecs par seconde (broker injoignable) :
+         * un rappel tous les 100 noierait le fichier. On rappelle a 10, 100, puis tous les 1000.
+         */
+        private static boolean rappelAttendu(long compte) {
+            return compte == 10 || compte == 100 || (compte % 1000 == 0);
+        }
+
+        private void annonce(String ligne) {
+            LOG.error(ligne);
+            appendRouteError(ligne);
+        }
+    }
+
+    /** Classe de l'erreur, son message utile, et la cause racine si elle dit autre chose. */
+    static String resumeErreur(Throwable error) {
+        String message = oneLine(error);
+        StringBuilder texte = new StringBuilder(error.getClass().getSimpleName());
+        if (message != null && !message.isEmpty()) {
+            texte.append(" : ").append(message);
+        }
+        Throwable racine = error;
+        while (racine.getCause() != null && racine.getCause() != racine) {
+            racine = racine.getCause();
+        }
+        if (racine != error) {
+            String cause = oneLine(racine);
+            if (cause != null && !cause.isEmpty() && !cause.equals(message)) {
+                texte.append(" (cause : ").append(racine.getClass().getSimpleName())
+                        .append(" : ").append(cause).append(')');
+            }
+        }
+        return texte.toString();
+    }
+
+    /** Meme repertoire que last-exit.log, en ajout : le fichier raconte les bugs dans le temps. */
+    private static void appendRouteError(String ligne) {
+        String texte = java.time.LocalDateTime.now() + "  " + ligne + System.lineSeparator();
+        for (String dir : new String[]{"logs", "/app/logs"}) {
+            try {
+                Path target = Paths.get(dir);
+                if (!Files.isDirectory(target)) {
+                    Files.createDirectories(target);
+                }
+                Files.write(target.resolve("route-errors.log"),
+                        texte.getBytes(java.nio.charset.StandardCharsets.UTF_8),
+                        java.nio.file.StandardOpenOption.CREATE,
+                        java.nio.file.StandardOpenOption.APPEND);
+                return;
+            } catch (Exception e) {
+                // best effort : un disque plein ne doit pas arreter la route qui echoue
+            }
+        }
     }
 
     /**

@@ -6,16 +6,16 @@ dans l'image : c'est le fichier monté qui décrit le travail du worker.
 
 ```sh
 docker run --rm -v /data/nyx/camels/camelworker1/camel-context.xml:/app/camel-context.xml \
-  snuids/camel4:v1.9
+  snuids/camel4:v1.10
 ```
 
 ## Version
 
-**Une seule version, partout : `v1.9`.**
+**Une seule version, partout : `v1.10`.**
 
 | où | comment |
 |---|---|
-| tag de l'image | `snuids/camel4:v1.9`, pris dans la **première ligne** du message de commit |
+| tag de l'image | `snuids/camel4:v1.10`, pris dans la **première ligne** du message de commit |
 | label OCI | `org.opencontainers.image.version`, posé à la construction |
 | variable d'environnement | `CAMEL_WORKER_VERSION`, même valeur, surchargeable par le compose |
 | lifesign | la route `ModuleInfo` publie `CAMEL_WORKER_VERSION` dans `NYX_MODULE_INFO` |
@@ -27,10 +27,10 @@ construction (le tag) et laisse le compose suivre :
 
 ```yaml
   camelworker1:
-    image: snuids/camel4:v1.9
+    image: snuids/camel4:v1.10
     environment:
       - workflow=CamelWorker1
-      - CAMEL_WORKER_VERSION=v1.9   # même valeur que le tag
+      - CAMEL_WORKER_VERSION=v1.10   # même valeur que le tag
 ```
 
 ## Dépendances
@@ -47,8 +47,8 @@ version que la LTS embarque.
 ## Construire
 
 ```sh
-docker build --build-arg VERSION=v1.9 --build-arg REVISION=$(git rev-parse --short HEAD) \
-  -t snuids/camel4:v1.9 .
+docker build --build-arg VERSION=v1.10 --build-arg REVISION=$(git rev-parse --short HEAD) \
+  -t snuids/camel4:v1.10 .
 ```
 
 La CI (`.github/workflows/build-container.yml`) fait exactement cela : elle prend le premier mot de
@@ -95,7 +95,7 @@ blanche.
 
 ```sh
 docker run --rm --entrypoint java -v /data/nyx/camels/camelworker2:/w:ro \
-  snuids/camel4:v1.9 -jar /app/app.jar --check /w/camel-context.xml /w/routes
+  snuids/camel4:v1.10 -jar /app/app.jar --check /w/camel-context.xml /w/routes
 ```
 
 Sortie **0** : le worker démarrerait. Sortie **1** : refusé, avec la raison sur une ligne. Rien ne
@@ -120,13 +120,44 @@ CHECK KO ./routes : 0 fichier(s) accepte(s), 1 refuse(s)
 CHECK KO : 1 refus — ce worker ne demarrerait pas.
 ```
 
+## Un bug dans une expression de route (`route-errors.log`)
+
+Un bug js ou java **dans une route ne fait pas sortir le processus** : chaque échange échoue, Camel
+écrit un `Failed delivery` complet (pile + table d'historique), et la route continue de battre. Sur
+une route à 1 s, le message utile est noyé, et rien ne résume l'état.
+
+Le chargeur écoute donc les échecs d'échange et écrit **une ligne par route fautive**, une seule
+fois, avec la classe de l'erreur, son message et la cause racine :
+
+```
+ERROR - PREMIERE ERREUR DE ROUTE : route=routeJsKo etape=timer://t1?period=2000 — ExpressionEvaluationException : Error evaluating expression: SyntaxError: Unnamed:5:9 Expected an operand but found eof
+ERROR - PREMIERE ERREUR DE ROUTE : route=routeJavaNpe etape=timer://t5?period=2000 — ExpressionEvaluationException : java.lang.NullPointerException: Cannot invoke "String.length()" because "<local6>" is null
+```
+
+La même ligne est ajoutée en mode ajout dans `logs/route-errors.log` (le volume des logs, lisible
+depuis l'hôte comme `last-exit.log`), donc l'historique survit aux redémarrages. Une erreur répétée
+ne parle plus qu'une fois ; tous les **100** échecs elle rappelle son compte (`ERREUR PERSISTANTE …
+(300 echecs)`), pour qu'un bug durable reste visible sans noyer le log.
+
+Ce que `--check` attrape ou non, mesuré :
+
+| bug dans le code | `--check` | au démarrage | à l'exécution |
+|---|---|---|---|
+| java qui ne compile pas | **`CHECK KO`**, la route est citée | `ARRET … jOOR compilation error`, sortie 1 | — |
+| js, erreur de syntaxe | `CHECK OK` — aveugle | la route démarre | `PREMIERE ERREUR DE ROUTE …` + `Failed delivery` par échange |
+| js ou java, erreur à l'exécution (variable inconnue, `null.length()`) | `CHECK OK` | la route démarre | idem |
+
+D'où la règle : `--check` avant de poser un fichier (il voit tout ce qui casse au chargement, dont
+le java compilé à la création de la route) ; pour une erreur d'exécution, c'est
+`logs/route-errors.log` et la colonne `ExchangesFailed` de `ROUTE_STATUS` qui parlent.
+
 ## Pourquoi le conteneur s'est arrêté
 
 Chaque sortie laisse **une ligne** qui dit quoi, dans quelle phase, pour quel workflow et quelle
 version — sur la sortie standard **et** dans `logs/main.log`, puisque c'est là qu'on regarde :
 
 ```
-ERROR - ARRET (phase=chargement des routes YAML de /app/./routes, workflow=CamelWorker2, version=v1.9) :
+ERROR - ARRET (phase=chargement des routes YAML de /app/./routes, workflow=CamelWorker2, version=v1.10) :
         routes YAML refusees par Camel — fichier invalide dans /app/./routes
 ERROR -   cause : java.lang.IllegalStateException — fichier file:///app/routes/camelworker2.camel.yaml :
         Failed to create route: Route Quartz at: >>> Choice[[When[simple{1==1
@@ -149,7 +180,7 @@ est posée — ailleurs elle noierait la ligne utile.
 fermeture et pas la cause. La toute dernière ligne est donc :
 
 ```
-ERROR - DERNIER MOT : ARRET (phase=chargement des routes YAML de /app/./routes, workflow=CamelWorker2, version=v1.9) : routes YAML refusees par Camel — fichier invalide dans /app/./routes
+ERROR - DERNIER MOT : ARRET (phase=chargement des routes YAML de /app/./routes, workflow=CamelWorker2, version=v1.10) : routes YAML refusees par Camel — fichier invalide dans /app/./routes
 ```
 
 Et la raison du dernier **échec** est écrite dans `logs/last-exit.log`, à côté de `main.log` : le
