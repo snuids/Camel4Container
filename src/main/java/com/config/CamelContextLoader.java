@@ -84,8 +84,7 @@ public class CamelContextLoader {
                 + ", version=" + env("CAMEL_WORKER_VERSION") + ") : " + why;
         LOG.error(stopReason);
         if (cause != null) {
-            LOG.error("  cause : " + cause.getClass().getName()
-                    + (cause.getMessage() == null ? "" : " — " + cause.getMessage()));
+            LOG.error("  cause : " + cause.getClass().getName() + " — " + raison(cause));
             if ("1".equals(System.getenv("CAMEL_EXIT_STACK"))) {
                 LOG.error("  pile complete :", cause);
             }
@@ -640,12 +639,8 @@ public class CamelContextLoader {
         StringBuilder text = new StringBuilder();
         text.append(java.time.LocalDateTime.now()).append("  ").append(reason).append('\n');
         if (cause != null) {
-            text.append("  cause : ").append(cause.getClass().getName());
-            String message = oneLine(cause);
-            if (message != null && !message.isEmpty()) {
-                text.append(" — ").append(message);
-            }
-            text.append('\n');
+            text.append("  cause : ").append(cause.getClass().getName())
+                    .append(" — ").append(raison(cause)).append('\n');
         }
         for (String dir : new String[]{"logs", "/app/logs"}) {
             try {
@@ -758,13 +753,56 @@ public class CamelContextLoader {
         return refused;
     }
 
-    /** Une ligne lisible : le message le plus parlant de la chaine, sans les sauts de ligne. */
+    /**
+     * La raison d'une erreur, tenant sur une ligne **utile** : snakeyaml ecrit
+     * `fichier X : \nsequence entries are not allowed here\n in file …, line 153, column 39`, donc
+     * la premiere ligne non vide n'est qu'un prefixe qui finit par « : » et ne dit rien. On coud
+     * les deux premieres lignes non vides (« fichier X : — sequence entries are not allowed
+     * here ») et on borne la longueur : joor, lui, recopie tout le script fautif.
+     */
+    private static String raison(Throwable error) {
+        for (Throwable current = error; current != null; current = current.getCause()) {
+            String message = current.getMessage();
+            if (message == null) {
+                continue;
+            }
+            StringBuilder texte = new StringBuilder();
+            int lignes = 0;
+            for (String line : message.split("\\R")) {
+                if (line.trim().isEmpty()) {
+                    continue;
+                }
+                if (lignes > 0) {
+                    texte.append(lignes == 1 ? " " : " | ");
+                }
+                texte.append(line.trim());
+                if (++lignes == 2) {
+                    break;
+                }
+            }
+            if (texte.length() > 0) {
+                return texte.length() > 400 ? texte.substring(0, 400) + "…" : texte.toString();
+            }
+        }
+        return error.getClass().getName();
+    }
+
+    /**
+     * Une ligne lisible : le message le plus parlant de la chaine, sans les sauts de ligne.
+     *
+     * La premiere ligne **non vide** et non pas simplement la premiere : snakeyaml prefixe ses
+     * erreurs d'un saut de ligne, donc la ligne 0 est vide et `cause :` sortait sans rien dire —
+     * exactement le silence qu'on cherche a supprimer. Si aucun message n'existe, la classe.
+     */
     private static String oneLine(Throwable error) {
         for (Throwable current = error; current != null; current = current.getCause()) {
             String message = current.getMessage();
-            if (message != null && !message.trim().isEmpty()) {
-                String[] lines = message.split("\n");
-                return lines[0].trim();
+            if (message != null) {
+                for (String line : message.split("\\R")) {
+                    if (!line.trim().isEmpty()) {
+                        return line.trim();
+                    }
+                }
             }
         }
         return error.getClass().getName();
