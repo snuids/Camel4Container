@@ -1,8 +1,8 @@
 name: Build Docker Container
 
 # La version de l'image est le premier mot de la premiere ligne du message de commit, et rien
-# d'autre : le tag, le label OCI et la variable CAMEL_WORKER_VERSION viennent tous de cette valeur,
-# pour que le module annonce toujours la version de l'image qui tourne.
+# d'autre : le tag et les labels OCI viennent de cette valeur, et la version publiee par le lifesign
+# est celle du pom.xml : la CI refuse de construire si les deux divergent.
 #   v1.3                     -> snuids/camel4:v1.3
 #   v1.3 Une phrase derriere -> snuids/camel4:v1.3
 #   "juste une phrase"       -> echec, aucune image publiee
@@ -36,6 +36,14 @@ jobs:
             exit 1
           fi
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          # La version du lifesign est Implementation-Version du jar, ecrite depuis le pom.xml.
+          # Un tag et un pom qui divergent publieraient une version fausse : on refuse.
+          POM_VERSION="$(sed -n 's:^  <version>\([^<]*\)</version>.*:\1:p' pom.xml | head -n1)"
+          TAG_VERSION="${VERSION#v}"
+          if [ "$POM_VERSION" != "$TAG_VERSION" ]; then
+            echo "pom.xml version=$POM_VERSION, version du commit=$TAG_VERSION : les deux doivent etre egales." >&2
+            exit 1
+          fi
 
       - name: Build Docker image
         run: |

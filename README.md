@@ -6,31 +6,36 @@ dans l'image : c'est le fichier monté qui décrit le travail du worker.
 
 ```sh
 docker run --rm -v /data/nyx/camels/camelworker1/camel-context.xml:/app/camel-context.xml \
-  snuids/camel4:v1.11
+  snuids/camel4:v1.12
 ```
 
 ## Version
 
-**Une seule version, partout : `v1.11`.**
+**Une seule version, partout : `v1.12`, portée par l'artefact — aucune variable d'environnement.**
 
 | où | comment |
 |---|---|
-| tag de l'image | `snuids/camel4:v1.11`, pris dans la **première ligne** du message de commit |
+| `pom.xml` | `<version>1.12</version>` : la source de vérité de la version du worker |
+| manifest du jar | `Implementation-Version`, écrit au build par `maven-jar-plugin` depuis le pom |
+| propriété système | le chargeur pose `nyx.worker.version=v1.12` au démarrage, avant de charger les routes |
+| lifesign | la route `ModuleInfo` publie `${sys:nyx.worker.version}` dans `NYX_MODULE_INFO` |
+| tag de l'image | `snuids/camel4:v1.12`, pris dans la **première ligne** du message de commit |
 | label OCI | `org.opencontainers.image.version`, posé à la construction |
-| variable d'environnement | `CAMEL_WORKER_VERSION`, même valeur, surchargeable par le compose |
-| lifesign | la route `ModuleInfo` publie `CAMEL_WORKER_VERSION` dans `NYX_MODULE_INFO` |
 
-La règle existe à cause d'un vieux défaut : la version du lifesign était écrite **en dur** dans le
-fichier de routes (`"version": "v1.0.1"`), donc elle ne bougeait pas quand l'image changeait — le
-module annonçait v1.0.1 aussi bien en v0.15 qu'en v0.19. Si tu changes la version, change-la à la
-construction (le tag) et laisse le compose suivre :
+La version du lifesign était écrite **en dur** dans le fichier de routes (`"version": "v1.0.1"`),
+puis passée par une variable d'environnement `CAMEL_WORKER_VERSION` que le compose surchargeait :
+elle restait à v1.6 quand l'image passait en v1.11. Une version ne peut pas être une variable
+d'environnement : elle est figée dans le jar quand il est construit, et le chargeur la publie.
+
+La CI refuse de construire si le `<version>` du `pom.xml` diffère du tag (premier mot du message de
+commit) : les deux doivent être bumpés ensemble. Les fichiers de routes lisent la valeur avec
+`${sys:nyx.worker.version}`, le compose n'a plus rien à déclarer :
 
 ```yaml
   camelworker1:
-    image: snuids/camel4:v1.11
+    image: snuids/camel4:v1.12
     environment:
       - workflow=CamelWorker1
-      - CAMEL_WORKER_VERSION=v1.11   # même valeur que le tag
 ```
 
 ## Dépendances
@@ -47,8 +52,8 @@ version que la LTS embarque.
 ## Construire
 
 ```sh
-docker build --build-arg VERSION=v1.11 --build-arg REVISION=$(git rev-parse --short HEAD) \
-  -t snuids/camel4:v1.11 .
+docker build --build-arg VERSION=v1.12 --build-arg REVISION=$(git rev-parse --short HEAD) \
+  -t snuids/camel4:v1.12 .
 ```
 
 La CI (`.github/workflows/build-container.yml`) fait exactement cela : elle prend le premier mot de
@@ -95,7 +100,7 @@ blanche.
 
 ```sh
 docker run --rm --entrypoint java -v /data/nyx/camels/camelworker2:/w:ro \
-  snuids/camel4:v1.11 -jar /app/app.jar --check /w/camel-context.xml /w/routes
+  snuids/camel4:v1.12 -jar /app/app.jar --check /w/camel-context.xml /w/routes
 ```
 
 Sortie **0** : le worker démarrerait. Sortie **1** : refusé, avec la raison sur une ligne. Rien ne

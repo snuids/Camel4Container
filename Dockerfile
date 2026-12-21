@@ -24,9 +24,10 @@ RUN mvn clean install
 # a besoin pour compiler les expressions <java> des routes.
 FROM eclipse-temurin:25-jdk-noble
 
-# La version est celle du tag de l image, passee par la CI. Elle est a la fois un label
-# (l image se decrit elle-meme) et une variable d environnement (les routes la publient dans le
-# lifesign : CAMEL_WORKER_VERSION). Le compose peut la surcharger.
+# Le tag et les labels OCI viennent du commit (premier mot de sa premiere ligne, passe par la CI).
+# La version du worker, elle, est celle du pom.xml : le build l'ecrit dans le manifest du jar
+# (Implementation-Version) et le chargeur la publie dans le lifesign. Aucune variable
+# d'environnement : une version est portee par l'artefact, pas surchargeable au deploiement.
 ARG VERSION=dev
 ARG REVISION=unknown
 LABEL org.opencontainers.image.title="Camel4Container" \
@@ -35,7 +36,6 @@ LABEL org.opencontainers.image.title="Camel4Container" \
       org.opencontainers.image.revision="${REVISION}" \
       org.opencontainers.image.source="https://github.com/snuids/Camel4Container" \
       org.opencontainers.image.licenses="GPL-3.0-only"
-ENV CAMEL_WORKER_VERSION="${VERSION}"
 
 # Set the working directory
 WORKDIR /app

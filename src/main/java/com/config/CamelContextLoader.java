@@ -76,12 +76,27 @@ public class CamelContextLoader {
     }
 
     /**
+     * Version du worker : Implementation-Version du manifest, ecrite par le build depuis le
+     * pom.xml (`${project.version}`) et prefixee par « v » comme le tag de l'image. Une version
+     * ne peut pas etre une variable d'environnement : elle est figee dans l'artefact quand il est
+     * construit, donc elle ne peut plus annoncer autre chose que l'image qui tourne.
+     */
+    private static String workerVersion() {
+        String value = CamelContextLoader.class.getPackage().getImplementationVersion();
+        if (value == null || value.trim().isEmpty()) {
+            return "inconnue";
+        }
+        value = value.trim();
+        return value.startsWith("v") ? value : "v" + value;
+    }
+
+    /**
      * Sortie en erreur, en une ligne : quoi, dans quelle phase, pour quel workflow et quelle
      * version. La pile complete n'est ecrite que si CAMEL_EXIT_STACK=1, sinon elle noie la ligne.
      */
     private static void stop(String why, Throwable cause) {
         stopReason = "ARRET (phase=" + phase + ", workflow=" + env("workflow")
-                + ", version=" + env("CAMEL_WORKER_VERSION") + ") : " + why;
+                + ", version=" + workerVersion() + ") : " + why;
         LOG.error(stopReason);
         if (cause != null) {
             LOG.error("  cause : " + cause.getClass().getName() + " — " + raison(cause));
@@ -96,7 +111,7 @@ public class CamelContextLoader {
     /** Sortie volontaire pour recharger les routes : ce n'est pas une panne, ca se lit comme tel. */
     private static void reload(String why) {
         stopReason = "RECHARGEMENT (phase=" + phase + ", workflow=" + env("workflow")
-                + ", version=" + env("CAMEL_WORKER_VERSION") + ") : " + why
+                + ", version=" + workerVersion() + ") : " + why
                 + " — le conteneur redemarre et relit les routes.";
         LOG.info(stopReason);
         writeLastExit(stopReason, null);
@@ -104,6 +119,10 @@ public class CamelContextLoader {
     }
 
     public static void main(String[] args) throws Exception {
+        // Les routes lisent la version avec ${sys:nyx.worker.version} : la propriete est posee ici,
+        // avant le chargement du XML Spring et des routes YAML.
+        System.setProperty("nyx.worker.version", workerVersion());
+
         // `--check` : dire si un fichier de routes demarrerait, sans demarrer le worker. Aucun
         // consommateur n'est cree, le broker n'est pas contacte : c'est la verification a passer
         // avant de poser un fichier en production, celle qui evite la boucle de redemarrages.
@@ -122,16 +141,14 @@ public class CamelContextLoader {
         // Ne pas imprimer tout l'environnement : un deploiement qui passe des identifiants par variables
         // (base de donnees, messagerie) les ecrivait dans le journal, donc dans la collecte de logs.
         // Seules les variables que ce runner utilise reellement sont affichees.
-        for (String name : new String[]{"workflow", "serverId", "CAMEL_WORKER_VERSION"}) {
+        for (String name : new String[]{"workflow", "serverId"}) {
             if (System.getenv(name) != null) {
                 System.out.println(name + ": " + System.getenv(name));
             }
         }
-        System.out.println("Implementation-Version: "
-                + CamelContextLoader.class.getPackage().getImplementationVersion());
-        LOG.info("DEMARRAGE (workflow={}, version={}, xml={}, implementation={})",
-                env("workflow"), env("CAMEL_WORKER_VERSION"), args[0],
-                CamelContextLoader.class.getPackage().getImplementationVersion());
+        System.out.println("Version: " + workerVersion() + " (Implementation-Version du manifest)");
+        LOG.info("DEMARRAGE (workflow={}, version={}, xml={})",
+                env("workflow"), workerVersion(), args[0]);
 
         String path = "file:" + args[0];
         Path filePath = Paths.get(args[0]);
@@ -182,7 +199,7 @@ public class CamelContextLoader {
             shuttingDown = true;
             if (stopReason == null) {
                 LOG.info("ARRET DEMANDE PAR LE SYSTEME (phase=" + phase + ", workflow="
-                        + env("workflow") + ", version=" + env("CAMEL_WORKER_VERSION")
+                        + env("workflow") + ", version=" + workerVersion()
                         + ") : signal recu (docker stop, SIGTERM/SIGINT) — fermeture du contexte.");
             } else {
                 LOG.info("fermeture du contexte apres : " + stopReason);
@@ -255,7 +272,7 @@ public class CamelContextLoader {
 
             phase = "veille";
             LOG.info("DEMARRAGE OK (workflow={}, version={}, routes={}, routes YAML={}, statut={})",
-                    env("workflow"), env("CAMEL_WORKER_VERSION"),
+                    env("workflow"), workerVersion(),
                     camelContext.getRoutes().size(),
                     Files.isDirectory(routesDir) ? routesDir.toString() : "aucun",
                     producerTemplate == null ? "non publie" : "publie sur ROUTE_STATUS");
