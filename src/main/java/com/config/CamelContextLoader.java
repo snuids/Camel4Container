@@ -119,7 +119,8 @@ public class CamelContextLoader {
     }
 
     public static void main(String[] args) throws Exception {
-        // Les routes lisent la version avec ${sys:nyx.worker.version} : la propriete est posee ici,
+        // Les routes lisent la version avec ${properties:nyx.worker.version} (fonction properties de
+        // Simple : composant properties, puis les proprietes systeme) : la propriete est posee ici,
         // avant le chargement du XML Spring et des routes YAML.
         System.setProperty("nyx.worker.version", workerVersion());
 
